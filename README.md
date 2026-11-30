@@ -11,7 +11,7 @@ bidirectional streaming all work against a real grpc-go server
 method registry); the connection-serving path is later work.
 
 - Zig 0.17.0 (`std.Io` model)
-- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.2.0, pinned by tag + hash in `build.zig.zon`
+- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.3.0, pinned by tag + hash in `build.zig.zon`
 - Plaintext h2c only (TLS is the caller's job — wrap your own reader/writer)
 
 ## Install

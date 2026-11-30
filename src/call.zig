@@ -84,15 +84,23 @@ pub const RawCall = struct {
         };
     }
 
-    /// Frames `msg` (5-byte prefix) and sends it as flow-controlled DATA.
-    /// Blocks while the send window is empty. One sender thread per call.
+    /// Frames `msg` (5-byte prefix) and sends it as flow-controlled DATA via
+    /// scatter-gather `sendVec` (no intermediate heap copy). Blocks while the
+    /// send window is empty. One sender thread per call.
     pub fn sendMessage(self: *RawCall, msg: []const u8) !void {
+        return self.sendFramed(msg, false);
+    }
+
+    /// Frames `msg` and sends it with optional `END_STREAM` coalesced onto the
+    /// final DATA frame. Used by `sendMessage` (`end_stream = false`) and
+    /// `Channel.unary` (`end_stream = true`).
+    pub fn sendFramed(self: *RawCall, msg: []const u8, end_stream: bool) !void {
+        if (self.send_closed) return error.StreamClosed;
         if (msg.len > self.chan.opts.max_send_message_size) return error.MessageTooLarge;
-        const buf = try self.chan.gpa.alloc(u8, frame.prefix_len + msg.len);
-        defer self.chan.gpa.free(buf);
-        buf[0..frame.prefix_len].* = frame.encodePrefix(@intCast(msg.len));
-        @memcpy(buf[frame.prefix_len..], msg);
-        try self.stream.send(buf, false);
+        const prefix = frame.encodePrefix(@intCast(msg.len));
+        const slices = [_][]const u8{ &prefix, msg };
+        try self.stream.sendVec(&slices, end_stream);
+        if (end_stream) self.send_closed = true;
     }
 
     /// Half-closes the request direction (empty DATA + END_STREAM).
@@ -121,7 +129,7 @@ pub const RawCall = struct {
         self.assembler.deinit();
         self.arena_state.deinit();
         self.ev_arena.deinit();
-        _ = self.chan.live_calls.fetchSub(1, .monotonic);
+        _ = self.chan.live_calls.fetchSub(1, .release);
     }
 
     /// Unlocks `recv_mu` and, if the response-head phase is still undecided
@@ -250,6 +258,9 @@ pub const RawCall = struct {
             };
             _ = scratch.reset(.retain_capacity);
         }
+        if (self.assembler.hasPartial() and (self.stat == null or self.stat.?.isOk())) {
+            self.stat = .{ .code = .internal, .message = "stream ended mid-message" };
+        }
         return self.stat orelse .{ .code = .internal, .message = "call ended without status" };
     }
 
@@ -319,7 +330,10 @@ pub const RawCall = struct {
                     self.abandon();
                     return;
                 }
-                try self.assembler.feed(d.payload);
+                // Once `readEvent` pops a DATA frame from the h2 stream, dropping
+                // it on OOM would desynchronize gRPC message framing for any later
+                // recv, so abandon the stream immediately.
+                self.assembler.feed(d.payload) catch |e| return self.failOom(e);
                 if (d.end_stream) {
                     // A gRPC response must end with trailers; DATA+END_STREAM is a violation.
                     if (self.stat == null) self.stat = .{ .code = .internal, .message = "stream ended without trailers" };
@@ -356,38 +370,60 @@ pub const RawCall = struct {
                     return;
                 }
                 if (parsed != 200) {
+                    const code = status_mod.codeFromHttpStatus(parsed);
+                    const msg = std.fmt.allocPrint(arena, "unexpected HTTP status \"{s}\"", .{http_status}) catch |e| {
+                        self.stat = .{ .code = code, .message = "unexpected HTTP status" };
+                        self.abandon();
+                        return e;
+                    };
                     try self.rejectHeadResponse(arena, hs, end_stream, .{
-                        .code = status_mod.codeFromHttpStatus(parsed),
-                        .message = try std.fmt.allocPrint(arena, "unexpected HTTP status \"{s}\"", .{http_status}),
+                        .code = code,
+                        .message = msg,
                     });
                     return;
                 }
                 const ct = findHeader(hs, "content-type") orelse "";
                 if (!isGrpcContentType(ct)) {
+                    const msg = std.fmt.allocPrint(arena, "bad content-type \"{s}\"", .{ct}) catch |e| {
+                        self.stat = .{ .code = .internal, .message = "bad content-type" };
+                        self.abandon();
+                        return e;
+                    };
                     try self.rejectHeadResponse(arena, hs, end_stream, .{
                         .code = .internal,
-                        .message = try std.fmt.allocPrint(arena, "bad content-type \"{s}\"", .{ct}),
+                        .message = msg,
                     });
                     return;
                 }
                 if (end_stream) {
                     // Trailers-Only: the whole response is this one HEADERS block.
-                    self.stat = try parseTrailerStatus(arena, hs, true);
-                    self.resp_trailers = try dupEntries(arena, hs);
+                    // `readEvent` has already popped it from the h2 queue, so OOM
+                    // here must commit `resource_exhausted` and end the call rather
+                    // than letting a later `finish()` hit `EndOfStream` -> `internal`.
+                    const st = parseTrailerStatus(arena, hs, true) catch |e| return self.failOom(e);
+                    const tr = dupEntries(arena, hs) catch |e| return self.failOom(e);
+                    self.stat = st;
+                    self.resp_trailers = tr;
                     self.state = .done;
                     return;
                 }
                 if (findHeader(hs, "grpc-encoding")) |enc| {
                     if (!std.mem.eql(u8, enc, "identity")) {
+                        const msg = std.fmt.allocPrint(arena, "unsupported grpc-encoding \"{s}\"", .{enc}) catch |e| {
+                            self.stat = .{ .code = .internal, .message = "unsupported grpc-encoding" };
+                            self.abandon();
+                            return e;
+                        };
                         self.stat = .{
                             .code = .internal,
-                            .message = try std.fmt.allocPrint(arena, "unsupported grpc-encoding \"{s}\"", .{enc}),
+                            .message = msg,
                         };
                         self.abandon();
                         return;
                     }
                 }
-                self.resp_headers = try dupEntries(arena, hs);
+                const hdrs = dupEntries(arena, hs) catch |e| return self.failOom(e);
+                self.resp_headers = hdrs;
                 self.state = .open;
             },
             .open => {
@@ -400,8 +436,10 @@ pub const RawCall = struct {
                     self.abandon();
                     return;
                 }
-                self.stat = try parseTrailerStatus(arena, hs, false);
-                self.resp_trailers = try dupEntries(arena, hs);
+                const st = parseTrailerStatus(arena, hs, false) catch |e| return self.failOom(e);
+                const tr = dupEntries(arena, hs) catch |e| return self.failOom(e);
+                self.stat = st;
+                self.resp_trailers = tr;
                 self.state = .done;
             },
             .done => {},
@@ -410,6 +448,8 @@ pub const RawCall = struct {
 
     /// Records an invalid initial HEADERS block: preserves trailers if the
     /// peer already closed the stream, otherwise cancels and ends the call.
+    /// `stat` is already a non-OK HTTP/content-type mapping, so it is committed
+    /// before duplicating trailers and preserved even if `dupEntries` OOMs.
     fn rejectHeadResponse(
         self: *RawCall,
         arena: std.mem.Allocator,
@@ -419,11 +459,26 @@ pub const RawCall = struct {
     ) !void {
         self.stat = stat;
         if (end_stream) {
-            self.resp_trailers = try dupEntries(arena, hs);
+            self.resp_trailers = dupEntries(arena, hs) catch |e| {
+                self.abandon();
+                return e;
+            };
             self.state = .done;
         } else {
             self.abandon();
         }
+    }
+
+    /// Commits `resource_exhausted` and abandons the stream after an OOM on an
+    /// already-popped inbound event, preventing later `recvMessage`/`finish`
+    /// calls from misreporting the broken stream as an internal protocol error.
+    fn failOom(self: *RawCall, err: anyerror) anyerror {
+        if (self.stat == null) self.stat = .{
+            .code = .resource_exhausted,
+            .message = "out of memory",
+        };
+        self.abandon();
+        return err;
     }
 
     /// Cancels the underlying stream and ends the call (used on protocol
@@ -489,6 +544,7 @@ pub fn Call(comptime M: anytype) type {
         const Self = @This();
 
         pub fn send(self: *Self, msg: Req) !void {
+            if (self.raw.send_closed) return error.StreamClosed;
             const bytes = try M.encode_req(self.raw.chan.gpa, msg);
             defer self.raw.chan.gpa.free(bytes);
             try self.raw.sendMessage(bytes);
@@ -1399,12 +1455,44 @@ test "header() waiter wakes and takes over when recvMessage exits on OOM (#10)" 
     testing.allocator.free(hf.payload);
     const sid = hf.hdr.sid;
 
-    // Fail the first `arena_state` allocation (inside `onHeaders` -> `dupEntries`
-    // on `th_recv`) while `state` is still `.awaiting_headers` and `head_settled`
-    // is false; `readEvent` itself already freed the h2 queue entry cleanly.
-    var fail_once = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    call.arena_state.deinit();
-    call.arena_state = std.heap.ArenaAllocator.init(fail_once.allocator());
+    // Fail only the first `ev_arena` allocation (inside `readEvent` on `th_recv`,
+    // BEFORE `advanceQueue()` pops the initial HEADERS), so `state` stays
+    // `.awaiting_headers` and `head_settled` stays false. `releaseRecvMu()` must
+    // wake `th_hdr`, which takes over `recv_mu`, consumes the still-queued
+    // HEADERS, and returns them cleanly.
+    const FailFirst = struct {
+        backing: std.mem.Allocator,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.failed.swap(true, .acq_rel)) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var fail_first: FailFirst = .{ .backing = testing.allocator };
+    call.ev_arena.deinit();
+    call.ev_arena = std.heap.ArenaAllocator.init(fail_first.allocator());
 
     var recv: BlockedRecv = .{ .call = &call };
     const th_recv = try std.Thread.spawn(.{}, BlockedRecv.run, .{&recv});
@@ -1422,15 +1510,6 @@ test "header() waiter wakes and takes over when recvMessage exits on OOM (#10)" 
     try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, b1.buf.items);
 
     th_recv.join();
-    call.arena_state.deinit();
-    call.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-
-    // Trailing HEADERS (END_STREAM) settles the call so the woken `th_hdr`
-    // takes over `recv_mu`, drives `step()`, and returns cleanly.
-    var tblk: testutil.RawPeer.HpackBlock = .{};
-    defer tblk.deinit(testing.allocator);
-    try tblk.literal(testing.allocator, "grpc-status", "0");
-    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
 
     var finished = false;
     var waited: u64 = 0;
@@ -1446,7 +1525,7 @@ test "header() waiter wakes and takes over when recvMessage exits on OOM (#10)" 
 
     try testing.expect(finished);
     try testing.expectEqual(@as(?anyerror, null), waiter.err);
-    try testing.expectEqual(@as(usize, 0), waiter.entries);
+    try testing.expectEqual(@as(usize, 2), waiter.entries);
 }
 
 test "recvMessage maps caller arena OutOfMemory to resource_exhausted (#10)" {
@@ -1568,5 +1647,255 @@ test "finishInto dupes status message into caller arena so it outlives call.dein
         };
         try testing.expect(st.isOk());
         try testing.expectEqualStrings("", st.message);
+    }
+}
+
+test "sendMessage and Call.send fail fast with StreamClosed after closeSend" {
+    var lb: testutil.Loopback = undefined;
+    try lb.start(testing.io, testing.allocator, unaryEchoHandler, null, .{});
+    defer lb.stop();
+
+    var call = try lb.chan.start(EchoM, .{});
+    defer call.deinit();
+    try call.send(.{ .text = "ok" });
+    try call.closeSend();
+    try testing.expectError(error.StreamClosed, call.send(.{ .text = "late" }));
+    try testing.expectError(error.StreamClosed, call.raw.sendMessage("late"));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("ok", (try call.recv(arena_state.allocator())).?.text);
+    try testing.expect((try call.recv(arena_state.allocator())) == null);
+    try testing.expect((try call.finish()).isOk());
+}
+
+test "assembler.feed OOM abandons call with resource_exhausted instead of corrupting framing" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var call = try rp.chan.startRaw("/test.Svc/FeedOom", .{});
+    defer call.deinit();
+    try call.closeSend();
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+
+    var hdr: testutil.RawPeer.HpackBlock = .{};
+    defer hdr.deinit(testing.allocator);
+    try hdr.status200(testing.allocator);
+    try hdr.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, hdr.buf.items);
+    const msg = [_]u8{ 0, 0, 0, 0, 4 } ++ "abcd".*;
+    try rp.writeFrame(.data, 0, sid, &msg);
+
+    // Wait for initial HEADERS first so state == .open, then fail assembler.feed.
+    _ = try call.header();
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    call.assembler.deinit();
+    call.assembler = frame.Assembler.init(fail.allocator(), 1024);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.OutOfMemory, call.recvMessage(arena_state.allocator()));
+    try testing.expectEqual(RawCall.State.done, call.state);
+    try testing.expectEqual(status_mod.Code.resource_exhausted, (try call.finish()).code);
+    const rst = try rp.readUntil(.rst_stream);
+    testing.allocator.free(rst.payload);
+}
+
+test "trailer dupEntries OOM does not leave stat partially committed as OK" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var call = try rp.chan.startRaw("/test.Svc/TrailerOom", .{});
+    defer call.deinit();
+    try call.closeSend();
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+
+    var hdr: testutil.RawPeer.HpackBlock = .{};
+    defer hdr.deinit(testing.allocator);
+    try hdr.status200(testing.allocator);
+    try hdr.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, hdr.buf.items);
+    _ = try call.header();
+
+    // Fail the first allocation in arena_state when trailing HEADERS arrive.
+    // parseTrailerStatus allocates nothing when grpc-message is absent, so
+    // dupEntries is the first allocation and must not leave self.stat = .ok.
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    call.arena_state.deinit();
+    call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+    var tblk: testutil.RawPeer.HpackBlock = .{};
+    defer tblk.deinit(testing.allocator);
+    try tblk.literal(testing.allocator, "grpc-status", "0");
+    try tblk.literal(testing.allocator, "x-tr", "v");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
+
+    const st = try call.finish();
+    try testing.expectEqual(status_mod.Code.resource_exhausted, st.code);
+}
+
+test "recvMessage OOM on trailing HEADERS preserves resource_exhausted in finish()" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var call = try rp.chan.startRaw("/test.Svc/RecvTrailerOom", .{});
+    defer call.deinit();
+    try call.closeSend();
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+
+    var hdr: testutil.RawPeer.HpackBlock = .{};
+    defer hdr.deinit(testing.allocator);
+    try hdr.status200(testing.allocator);
+    try hdr.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, hdr.buf.items);
+    _ = try call.header();
+
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    call.arena_state.deinit();
+    call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+    var tblk: testutil.RawPeer.HpackBlock = .{};
+    defer tblk.deinit(testing.allocator);
+    try tblk.literal(testing.allocator, "grpc-status", "0");
+    try tblk.literal(testing.allocator, "x-tr", "v");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
+
+    var msg_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer msg_arena.deinit();
+    try testing.expectError(error.OutOfMemory, call.recvMessage(msg_arena.allocator()));
+    try testing.expectEqual(RawCall.State.done, call.state);
+    // Subsequent finish() must see resource_exhausted, not EndOfStream -> internal.
+    try testing.expectEqual(status_mod.Code.resource_exhausted, (try call.finish()).code);
+}
+
+test "recvMessage OOM on Trailers-Only, initial HEADERS, and rejectHeadResponse settles stat" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var msg_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer msg_arena.deinit();
+
+    // 1) Trailers-Only OOM in recvMessage -> finish() is resource_exhausted, not internal.
+    {
+        var call = try rp.chan.startRaw("/test.Svc/ToOom", .{});
+        defer call.deinit();
+        try call.closeSend();
+        const hf = try rp.readUntil(.headers);
+        testing.allocator.free(hf.payload);
+
+        var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        call.arena_state.deinit();
+        call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+        var blk: testutil.RawPeer.HpackBlock = .{};
+        defer blk.deinit(testing.allocator);
+        try blk.status200(testing.allocator);
+        try blk.literal(testing.allocator, "content-type", "application/grpc");
+        try blk.literal(testing.allocator, "grpc-status", "0");
+        try blk.literal(testing.allocator, "x-tr", "v");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, hf.hdr.sid, blk.buf.items);
+
+        try testing.expectError(error.OutOfMemory, call.recvMessage(msg_arena.allocator()));
+        try testing.expectEqual(RawCall.State.done, call.state);
+        try testing.expect(call.head_settled.load(.acquire));
+        try testing.expectEqual(status_mod.Code.resource_exhausted, (try call.finish()).code);
+    }
+
+    // 2) Initial response HEADERS dupEntries OOM -> abandons stream so following DATA
+    // cannot be misread as "DATA received before response headers".
+    {
+        var call = try rp.chan.startRaw("/test.Svc/InitHdrOom", .{});
+        defer call.deinit();
+        try call.closeSend();
+        const hf = try rp.readUntil(.headers);
+        testing.allocator.free(hf.payload);
+        const sid = hf.hdr.sid;
+
+        var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        call.arena_state.deinit();
+        call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+        var blk: testutil.RawPeer.HpackBlock = .{};
+        defer blk.deinit(testing.allocator);
+        try blk.status200(testing.allocator);
+        try blk.literal(testing.allocator, "content-type", "application/grpc");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, blk.buf.items);
+        const body = [_]u8{ 0, 0, 0, 0, 2 } ++ "ok".*;
+        try rp.writeFrame(.data, 0, sid, &body);
+
+        try testing.expectError(error.OutOfMemory, call.recvMessage(msg_arena.allocator()));
+        try testing.expectEqual(RawCall.State.done, call.state);
+        try testing.expect(call.head_settled.load(.acquire));
+        try testing.expectEqual(status_mod.Code.resource_exhausted, (try call.finish()).code);
+        const rst = try rp.readUntil(.rst_stream);
+        testing.allocator.free(rst.payload);
+    }
+
+    // 3) rejectHeadResponse (HTTP 502 + END_STREAM) OOM inside dupEntries preserves
+    // the already-mapped `.unavailable` status with empty trailers.
+    {
+        var call = try rp.chan.startRaw("/test.Svc/RejectDupOom", .{});
+        defer call.deinit();
+        try call.closeSend();
+        const hf = try rp.readUntil(.headers);
+        testing.allocator.free(hf.payload);
+
+        // Allow 1 arena chunk for allocPrint("unexpected HTTP status \"502\""),
+        // then fail the next allocation inside dupEntries.
+        var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+        call.arena_state.deinit();
+        call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+        var blk: testutil.RawPeer.HpackBlock = .{};
+        defer blk.deinit(testing.allocator);
+        try blk.literal(testing.allocator, ":status", "502");
+        try blk.literal(testing.allocator, "content-type", "text/html");
+        // Exceed ArenaAllocator's initial chunk so allocPrint succeeds on the
+        // first backing allocation and dupEntries deterministically hits OOM.
+        const pad: [100]u8 = @splat('x');
+        for (0..64) |_| try blk.literal(testing.allocator, "x-proxy-pad", &pad);
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, hf.hdr.sid, blk.buf.items);
+
+        try testing.expectError(error.OutOfMemory, call.recvMessage(msg_arena.allocator()));
+        try testing.expectEqual(RawCall.State.done, call.state);
+        try testing.expectEqual(@as(usize, 0), call.trailers().entries.len);
+        const st = try call.finish();
+        try testing.expectEqual(status_mod.Code.unavailable, st.code);
+        try testing.expectEqualStrings("unexpected HTTP status \"502\"", st.message);
+    }
+
+    // 4) rejectHeadResponse (HTTP 502 + END_STREAM) OOM inside allocPrint itself
+    // still preserves `.unavailable` with static fallback message.
+    {
+        var call = try rp.chan.startRaw("/test.Svc/RejectMsgOom", .{});
+        defer call.deinit();
+        try call.closeSend();
+        const hf = try rp.readUntil(.headers);
+        testing.allocator.free(hf.payload);
+
+        var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        call.arena_state.deinit();
+        call.arena_state = std.heap.ArenaAllocator.init(fail.allocator());
+
+        var blk: testutil.RawPeer.HpackBlock = .{};
+        defer blk.deinit(testing.allocator);
+        try blk.literal(testing.allocator, ":status", "502");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, hf.hdr.sid, blk.buf.items);
+
+        try testing.expectError(error.OutOfMemory, call.recvMessage(msg_arena.allocator()));
+        try testing.expectEqual(RawCall.State.done, call.state);
+        const st = try call.finish();
+        try testing.expectEqual(status_mod.Code.unavailable, st.code);
+        try testing.expectEqualStrings("unexpected HTTP status", st.message);
     }
 }

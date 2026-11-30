@@ -23,7 +23,7 @@ pub const Metadata = struct {
     /// library call taking a caller-supplied string, and an assert would abort
     /// the process over it in every safe build.
     pub fn getBin(self: Metadata, arena: std.mem.Allocator, name: []const u8) !?[]u8 {
-        if (name.len < 4 or !std.ascii.eqlIgnoreCase(name[name.len - 4 ..], "-bin")) {
+        if (name.len <= 4 or !std.ascii.eqlIgnoreCase(name[name.len - 4 ..], "-bin")) {
             return error.NotBinaryMetadata;
         }
         const v = self.get(name) orelse return null;
@@ -94,10 +94,13 @@ pub fn isValidName(name: []const u8) bool {
 }
 
 /// Whether a metadata value is legal to put on the wire: printable ASCII
-/// (0x20–0x7E), per the gRPC spec's `ASCII-Value`. Binary metadata travels
-/// base64-encoded under a `-bin` key, so it is printable too. Empty is allowed
-/// — the spec's grammar says otherwise but real implementations send it.
+/// (0x20–0x7E) without leading or trailing SP (0x20), matching the gRPC spec's
+/// `ASCII-Value` and HTTP/2 RFC 9113 §8.2.1 (which forbids leading/trailing
+/// SP/HTAB and is strictly enforced by zig-http2 v0.3.0). Binary metadata
+/// travels base64-encoded under a `-bin` key, so it is printable too. Empty is
+/// allowed — the spec's grammar says otherwise but real implementations send it.
 pub fn isValidValue(value: []const u8) bool {
+    if (value.len > 0 and (value[0] == ' ' or value[value.len - 1] == ' ')) return false;
     for (value) |ch| {
         if (ch < 0x20 or ch > 0x7e) return false;
     }
@@ -247,6 +250,10 @@ test "isValidValue accepts printable ASCII, rejects control bytes" {
     try testing.expect(!isValidValue("v\n"));
     try testing.expect(!isValidValue("v\x00"));
     try testing.expect(!isValidValue("hi\x7f"));
+    // RFC 9113 §8.2.1 forbids leading/trailing SP in HTTP/2 field values.
+    try testing.expect(!isValidValue(" leading"));
+    try testing.expect(!isValidValue("trailing "));
+    try testing.expect(!isValidValue(" "));
 }
 
 test "getBin rejects a non -bin name instead of asserting" {
@@ -256,6 +263,7 @@ test "getBin rejects a non -bin name instead of asserting" {
     // Previously std.debug.assert — an abort, in every safe build, over a
     // caller-supplied string.
     try testing.expectError(error.NotBinaryMetadata, md.getBin(arena_state.allocator(), "k"));
+    try testing.expectError(error.NotBinaryMetadata, md.getBin(arena_state.allocator(), "-bin"));
 }
 
 test "getBin accepts case-insensitive -bin suffix and rejects malformed '=' padding" {
