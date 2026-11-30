@@ -11,7 +11,7 @@ bidirectional streaming all work against a real grpc-go server
 method registry); the connection-serving path is later work.
 
 - Zig 0.17.0 (`std.Io` model)
-- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.3.0, pinned by tag + hash in `build.zig.zon`
+- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.3.1, pinned by tag + hash in `build.zig.zon`
 - Plaintext h2c only (TLS is the caller's job — wrap your own reader/writer)
 
 ## Install
@@ -19,7 +19,7 @@ method registry); the connection-serving path is later work.
 Fetch `zig-grpc` into `build.zig.zon`:
 
 ```sh
-zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.2.0.tar.gz
+zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.2.1.tar.gz
 ```
 
 Then wire the `zig_grpc` module in `build.zig`:
