@@ -19,7 +19,7 @@ method registry); the connection-serving path is later work.
 Fetch `zig-grpc` into `build.zig.zon`:
 
 ```sh
-zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.2.0.tar.gz
 ```
 
 Then wire the `zig_grpc` module in `build.zig`:

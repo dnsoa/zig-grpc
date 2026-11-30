@@ -27,7 +27,7 @@ pub const Channel = struct {
     pub const Options = struct {
         authority: []const u8 = "",
         scheme: []const u8 = "http",
-        user_agent: []const u8 = "grpc-zig/0.1",
+        user_agent: []const u8 = "grpc-zig/0.2",
         max_recv_message_size: u32 = 4 << 20, // grpc-go default
         max_send_message_size: u32 = std.math.maxInt(u32),
         /// Best-effort `TCP_NODELAY` on sockets dialed by `connectTcp` so

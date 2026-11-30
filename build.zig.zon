@@ -1,6 +1,6 @@
 .{
     .name = .zig_grpc,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0xe32e066f4b1ab5fb,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
