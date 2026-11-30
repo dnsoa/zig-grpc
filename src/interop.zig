@@ -67,14 +67,15 @@ fn appendVarint(out: *std.ArrayList(u8), gpa: std.mem.Allocator, v: usize) !void
 
 fn readVarint(bytes: []const u8, i: *usize) !usize {
     var shift: u6 = 0;
-    var v: usize = 0;
+    var v: u64 = 0;
     while (i.* < bytes.len) {
         const b = bytes[i.*];
         i.* += 1;
-        v |= @as(usize, b & 0x7f) << shift;
-        if (b & 0x80 == 0) return v;
+        if (shift == 63 and b > 1) return error.Malformed;
+        v |= @as(u64, b & 0x7f) << shift;
+        if (b & 0x80 == 0) return std.math.cast(usize, v) orelse error.Malformed;
+        if (shift == 63) return error.Malformed;
         shift += 7;
-        if (shift > 56) return error.Malformed;
     }
     return error.Malformed;
 }

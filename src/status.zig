@@ -90,11 +90,13 @@ pub fn codeFromTransportError(err: anyerror) Code {
     return switch (err) {
         // The connection is going away or gone; a new one is safe to retry on.
         // Zig 0.17 converges EPIPE/ECONNRESET on the write path to WriteFailed,
-        // and zig-http2 marks the connection dead immediately on write failure.
+        // and zig-http2 marks the connection dead immediately on write failure
+        // or outbound write_timeout_ms expiry (Timeout).
         error.ConnectionClosed,
         error.GoingAway,
         error.StreamIdsExhausted,
         error.WriteFailed,
+        error.Timeout,
         => .unavailable,
         // Deliberately NOT `unavailable`. zig-http2's send path returns
         // StreamReset for two different things: a peer RST (whose error code
@@ -106,15 +108,19 @@ pub fn codeFromTransportError(err: anyerror) Code {
         // actually saw the RST, `RawCall.stat` has the real code via
         // `codeFromH2Error`, and `recordFailure` prefers it over this fallback.
         error.StreamReset => .unknown,
+        error.StreamClosed => .failed_precondition,
         error.StreamCancelled => .cancelled,
         error.DeadlineExceeded => .deadline_exceeded,
         // Too big to ever send/receive — retrying unchanged will not help.
         error.MessageTooLarge, error.HeadersTooLarge => .resource_exhausted,
         error.OutOfMemory => .resource_exhausted,
-        // Caller-supplied metadata we refused before it reached the wire.
+        // Caller-supplied metadata or outbound HTTP/2 headers (zig-http2 v0.3.0
+        // InvalidHeader for :path/:authority/:scheme/header validation) refused
+        // before reaching the wire.
         error.ReservedMetadataName,
         error.InvalidMetadataName,
         error.InvalidMetadataValue,
+        error.InvalidHeader,
         => .invalid_argument,
         error.CompressedUnsupported, error.MalformedFrame => .internal,
         else => .unknown,
@@ -205,10 +211,13 @@ test "codeFromTransportError separates retryable from terminal" {
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.GoingAway));
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.StreamIdsExhausted));
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.WriteFailed));
+    try testing.expectEqual(Code.unavailable, codeFromTransportError(error.Timeout));
     // These will not get better on retry.
     try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.HeadersTooLarge));
     try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.MessageTooLarge));
     try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.InvalidMetadataValue));
+    try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.InvalidHeader));
+    try testing.expectEqual(Code.failed_precondition, codeFromTransportError(error.StreamClosed));
     try testing.expectEqual(Code.cancelled, codeFromTransportError(error.StreamCancelled));
     try testing.expectEqual(Code.deadline_exceeded, codeFromTransportError(error.DeadlineExceeded));
     try testing.expectEqual(Code.unknown, codeFromTransportError(error.SomethingNobodyMapped));

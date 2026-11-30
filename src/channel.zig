@@ -41,6 +41,10 @@ pub const Channel = struct {
         /// Ignored by `init` — callers managing their own TCP transport should
         /// configure `TCP_NODELAY` on their socket directly.
         tcp_nodelay: bool = true,
+        /// Underlying `zig-http2` client transport configuration (flow-control
+        /// windows, `max_frame_size`, `write_timeout_ms`, keepalive PINGs,
+        /// HPACK table/header limits, and anti-flood guards).
+        h2: h2.ClientConfig = .{},
     };
 
     /// `self` must stay at a stable address until `deinit` (the h2 client's
@@ -63,10 +67,21 @@ pub const Channel = struct {
     /// server (grpc-go among them) rejects, with nothing here to say why.
     /// `connectTcp` derives `host:port`; over a transport we did not dial, only
     /// the caller knows the authority.
+    fn validateOptions(opts: Options, allow_empty_authority: bool) !void {
+        if (opts.authority.len == 0) {
+            if (!allow_empty_authority) return error.AuthorityRequired;
+        } else if (!h2.proto.isValidAuthority(opts.authority)) {
+            return error.InvalidHeader;
+        }
+        if (!h2.proto.isValidScheme(opts.scheme) or !h2.proto.isValidFieldValue(opts.user_agent)) {
+            return error.InvalidHeader;
+        }
+    }
+
     pub fn init(self: *Channel, io: Io, gpa: std.mem.Allocator, r: *Io.Reader, w: *Io.Writer, opts: Options) !void {
-        if (opts.authority.len == 0) return error.AuthorityRequired;
+        try validateOptions(opts, false);
         self.* = .{ .io = io, .gpa = gpa, .h2c = undefined, .opts = opts };
-        try self.h2c.init(io, gpa, r, w);
+        try self.h2c.initWithConfig(io, gpa, r, w, opts.h2);
     }
 
     /// Heap-pinned transport state for connectTcp: the reader/writer hold
@@ -110,6 +125,7 @@ pub const Channel = struct {
     /// hostname. The channel owns the socket. For TLS, wrap your own
     /// reader/writer and use `init` instead.
     pub fn connectTcp(self: *Channel, io: Io, gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Options) !void {
+        try validateOptions(opts, true);
         const was_bracketed = host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']';
         const bare_host = if (was_bracketed) host[1 .. host.len - 1] else host;
 
@@ -153,24 +169,41 @@ pub const Channel = struct {
         // RequestHead.headers is []const hpack.Header (not the types.Header
         // re-exported as h2.Header); they are structurally identical but
         // distinct named types, so build the one openStream consumes.
-        var headers: std.ArrayList(h2.hpack.Header) = .empty;
-        defer headers.deinit(self.gpa);
-        try headers.append(self.gpa, .{ .name = "te", .value = "trailers" });
-        try headers.append(self.gpa, .{ .name = "content-type", .value = "application/grpc" });
-        try headers.append(self.gpa, .{ .name = "user-agent", .value = self.opts.user_agent });
+        // Avoid heap allocation on the common path (<= 12 user metadata entries).
+        const fixed_count: usize = 3 + @as(usize, if (call_opts.timeout_ns != null) 1 else 0);
+        const total_count = fixed_count + call_opts.metadata.len;
+        var stack_headers: [16]h2.hpack.Header = undefined;
+        const heap_headers: ?[]h2.hpack.Header = if (total_count > stack_headers.len)
+            try self.gpa.alloc(h2.hpack.Header, total_count)
+        else
+            null;
+        defer if (heap_headers) |hh| self.gpa.free(hh);
+        const headers = if (heap_headers) |hh| hh else stack_headers[0..total_count];
+
+        var idx: usize = 0;
+        headers[idx] = .{ .name = "te", .value = "trailers" };
+        idx += 1;
+        headers[idx] = .{ .name = "content-type", .value = "application/grpc" };
+        idx += 1;
+        headers[idx] = .{ .name = "user-agent", .value = self.opts.user_agent };
+        idx += 1;
         var tbuf: [9]u8 = undefined;
         if (call_opts.timeout_ns) |ns| {
-            try headers.append(self.gpa, .{ .name = "grpc-timeout", .value = metadata_mod.encodeTimeout(ns, &tbuf) });
+            headers[idx] = .{ .name = "grpc-timeout", .value = metadata_mod.encodeTimeout(ns, &tbuf) };
+            idx += 1;
         }
         for (call_opts.metadata) |e| {
-            try headers.append(self.gpa, .{ .name = e.name, .value = e.value });
+            headers[idx] = .{ .name = e.name, .value = e.value };
+            idx += 1;
         }
+        std.debug.assert(idx == total_count);
+
         const s = try self.h2c.openStream(.{
             .method = "POST",
             .scheme = self.opts.scheme,
             .path = path,
             .authority = self.opts.authority,
-            .headers = headers.items,
+            .headers = headers,
         }, false);
         return call_mod.RawCall.init(self, s);
     }
@@ -207,6 +240,14 @@ pub const Channel = struct {
             return e;
         };
         defer self.gpa.free(req_bytes);
+
+        if (req_bytes.len > self.opts.max_send_message_size) {
+            writeStatusBestEffort(call_opts, arena, .{
+                .code = .resource_exhausted,
+                .message = @errorName(error.MessageTooLarge),
+            });
+            return error.MessageTooLarge;
+        }
 
         var raw = self.startRawValidated(M.path, call_opts) catch |e| {
             // No call exists yet, so there is no RawCall.stat to prefer.
@@ -267,18 +308,14 @@ fn validateMetadata(entries: []const call_mod.Metadata.Entry) !void {
     }
 }
 
-/// Sends one unary request payload and half-closes the stream.
-/// If `sendMessage` or `closeSend` hits `error.StreamReset`, the peer already
-/// ended the stream (e.g. early Trailers-Only + RST_STREAM(NO_ERROR), graceful
-/// GOAWAY refusal, or RST_STREAM), or a local `cancel()` fired. Swallowing it
-/// lets `unary()` fall through to `recv`/`finish` and surface the real Status
+/// Sends one unary request payload with `END_STREAM` coalesced onto the final
+/// DATA frame. If sending hits `error.StreamReset`, the peer already ended the
+/// stream (e.g. early Trailers-Only + RST_STREAM(NO_ERROR), graceful GOAWAY
+/// refusal, or RST_STREAM), or a local `cancel()` fired. Swallowing it lets
+/// `unary()` fall through to `recv`/`finish` and surface the real Status
 /// instead of collapsing to `Code.unknown`.
 fn sendUnaryPayload(raw: *call_mod.RawCall, req_bytes: []const u8) !void {
-    raw.sendMessage(req_bytes) catch |e| switch (e) {
-        error.StreamReset => return,
-        else => return e,
-    };
-    raw.closeSend() catch |e| switch (e) {
+    raw.sendFramed(req_bytes, true) catch |e| switch (e) {
         error.StreamReset => return,
         else => return e,
     };
@@ -329,13 +366,19 @@ fn formatDefaultAuthority(gpa: std.mem.Allocator, bare_host: []const u8, port: u
     return std.fmt.allocPrint(gpa, "{s}:{d}", .{ bare_host, port });
 }
 
-/// Copies `st` into `call_opts.status_out`, duping the message into `arena` —
-/// a status read off the call points into the call's arena, which dies with it.
-/// Used where the RPC otherwise succeeded, so an allocator failure is reported
-/// rather than silently producing a status with no message.
+/// Copies `st` into `call_opts.status_out`, duping any non-empty message into
+/// `arena` — a status read off the call points into the call's arena, which
+/// dies with it. Used where the RPC otherwise succeeded, so an allocator
+/// failure is reported rather than silently dropping the message; on OOM
+/// `status_out` is still populated with `.resource_exhausted` so callers that
+/// passed `undefined` never observe uninitialized memory.
 fn writeStatus(call_opts: call_mod.CallOptions, arena: std.mem.Allocator, st: call_mod.Status) !void {
     const out = call_opts.status_out orelse return;
-    out.* = .{ .code = st.code, .message = try arena.dupe(u8, st.message) };
+    const msg = if (st.message.len == 0) "" else arena.dupe(u8, st.message) catch |e| {
+        out.* = .{ .code = .resource_exhausted, .message = @errorName(e) };
+        return e;
+    };
+    out.* = .{ .code = st.code, .message = msg };
 }
 
 /// Same, for paths already returning an error. Propagating an allocator failure
@@ -344,7 +387,8 @@ fn writeStatus(call_opts: call_mod.CallOptions, arena: std.mem.Allocator, st: ca
 /// still be written — only the message degrades to empty.
 fn writeStatusBestEffort(call_opts: call_mod.CallOptions, arena: std.mem.Allocator, st: call_mod.Status) void {
     const out = call_opts.status_out orelse return;
-    out.* = .{ .code = st.code, .message = arena.dupe(u8, st.message) catch "" };
+    const msg = if (st.message.len == 0) "" else arena.dupe(u8, st.message) catch "";
+    out.* = .{ .code = st.code, .message = msg };
 }
 
 /// Records a mid-call transport failure. The RawCall's own mapping wins when
@@ -1238,4 +1282,184 @@ test "connectTcp enables TCP_NODELAY by default and respects tcp_nodelay=false (
             try testing.expectEqual(@as(c_int, 0), val);
         }
     }
+}
+
+test "init validates authority, scheme, and user_agent before touching transport" {
+    var rbuf: [1]u8 = undefined;
+    var r = std.Io.Reader.fixed(&rbuf);
+    var wbuf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&wbuf);
+
+    const bad_cases = [_]Channel.Options{
+        .{ .authority = "bad host" },
+        .{ .authority = "example.com", .scheme = "1bad" },
+        .{ .authority = "example.com", .user_agent = " leading-space" },
+        .{ .authority = "example.com", .user_agent = "ua\r\nx: 1" },
+    };
+    for (bad_cases) |opts| {
+        var chan: Channel = undefined;
+        try testing.expectError(error.InvalidHeader, chan.init(testing.io, testing.allocator, &r, &w, opts));
+        // connectTcp also rejects invalid options before attempting DNS/TCP dial.
+        try testing.expectError(error.InvalidHeader, chan.connectTcp(testing.io, testing.allocator, "127.0.0.1", 1, opts));
+    }
+}
+
+test "unary rejects oversized request before opening a stream on the wire" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    rp.chan.opts.max_send_message_size = 3;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var st: status_mod.Status = undefined;
+    try testing.expectError(error.MessageTooLarge, rp.chan.unary(
+        UnaryM,
+        arena_state.allocator(),
+        .{ .text = "too-long" },
+        .{ .status_out = &st },
+    ));
+    try testing.expectEqual(status_mod.Code.resource_exhausted, st.code);
+    try testing.expectEqual(@as(u32, 0), rp.chan.h2c.activeStreams());
+    // Stream ID 1 was never allocated because openStream was not called.
+    try testing.expectEqual(@as(u32, 1), rp.chan.h2c.next_id.load(.acquire));
+}
+
+test "unary coalesces request DATA and END_STREAM into a single DATA frame" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var runner: UnaryRunner = .{ .chan = &rp.chan };
+    const th = try std.Thread.spawn(.{}, UnaryRunner.run, .{&runner});
+
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+    try testing.expectEqual(@as(u8, 0), hf.hdr.flags & h2.proto.flag_end_stream);
+
+    const df = try rp.readUntil(.data);
+    defer testing.allocator.free(df.payload);
+    try testing.expectEqual(sid, df.hdr.sid);
+    try testing.expect((df.hdr.flags & h2.proto.flag_end_stream) != 0);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 7 }, df.payload[0..5]);
+    try testing.expectEqualStrings("payload", df.payload[5..]);
+
+    var blk: testutil.RawPeer.HpackBlock = .{};
+    defer blk.deinit(testing.allocator);
+    try blk.status200(testing.allocator);
+    try blk.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, blk.buf.items);
+    try rp.writeFrame(.data, 0, sid, df.payload);
+    var tblk: testutil.RawPeer.HpackBlock = .{};
+    defer tblk.deinit(testing.allocator);
+    try tblk.literal(testing.allocator, "grpc-status", "0");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
+    th.join();
+
+    try testing.expectEqual(@as(?anyerror, null), runner.err);
+    try testing.expectEqual(status_mod.Code.ok, runner.code);
+}
+
+test "unary initializes status_out on OK writeStatus OOM and handles >12 metadata entries" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    // 1) > 12 user metadata entries exercises the heap fallback in startRawValidated.
+    var many_md: [14]call_mod.Metadata.Entry = undefined;
+    for (&many_md, 0..) |*e, i| {
+        e.* = .{ .name = if (i % 2 == 0) "x-a" else "x-b", .value = "v" };
+    }
+    {
+        var call = try rp.chan.startRaw("/test.Svc/ManyMd", .{
+            .metadata = &many_md,
+            .timeout_ns = 5 * std.time.ns_per_s,
+        });
+        defer call.deinit();
+        try call.closeSend();
+        const hf = try rp.readUntil(.headers);
+        testing.allocator.free(hf.payload);
+        var blk: testutil.RawPeer.HpackBlock = .{};
+        defer blk.deinit(testing.allocator);
+        try blk.status200(testing.allocator);
+        try blk.literal(testing.allocator, "content-type", "application/grpc");
+        try blk.literal(testing.allocator, "grpc-status", "0");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, hf.hdr.sid, blk.buf.items);
+        try testing.expect((try call.finish()).isOk());
+    }
+
+    // 2) OK status with non-empty grpc-message where writeStatus's arena.dupe OOMs:
+    // status_out must still be initialized (not left undefined) with resource_exhausted.
+    const ZeroCopyResMsg = struct {
+        pub fn encode(_: @This(), gpa: std.mem.Allocator) ![]u8 {
+            return gpa.dupe(u8, "x");
+        }
+        pub fn decode(_: std.mem.Allocator, _: []const u8) !@This() {
+            return .{};
+        }
+    };
+    const ZeroCopyM = codec_mod.Method(ZeroCopyResMsg, ZeroCopyResMsg){ .path = "/test.Svc/OkMsgOom" };
+    const OkOomRunner = struct {
+        chan: *Channel,
+        err: ?anyerror = null,
+        st: status_mod.Status = undefined,
+
+        fn run(self: *@This()) void {
+            var backing = std.heap.ArenaAllocator.init(testing.allocator);
+            defer backing.deinit();
+            // Allow 1 allocation for recvMessage's 1-byte payload dupe, then fail
+            // the 2nd allocation inside writeStatus's arena.dupe(st.message).
+            var fail = testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 1 });
+            if (self.chan.unary(ZeroCopyM, fail.allocator(), .{}, .{ .status_out = &self.st })) |_| {} else |e| {
+                self.err = e;
+            }
+        }
+    };
+
+    var runner: OkOomRunner = .{ .chan = &rp.chan };
+    const th = try std.Thread.spawn(.{}, OkOomRunner.run, .{&runner});
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+
+    var blk: testutil.RawPeer.HpackBlock = .{};
+    defer blk.deinit(testing.allocator);
+    try blk.status200(testing.allocator);
+    try blk.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, blk.buf.items);
+    const body = [_]u8{ 0, 0, 0, 0, 1, 'x' };
+    try rp.writeFrame(.data, 0, sid, &body);
+    var tblk: testutil.RawPeer.HpackBlock = .{};
+    defer tblk.deinit(testing.allocator);
+    try tblk.literal(testing.allocator, "grpc-status", "0");
+    try tblk.literal(testing.allocator, "grpc-message", "ok-note");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
+    th.join();
+
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), runner.err);
+    try testing.expectEqual(status_mod.Code.resource_exhausted, runner.st.code);
+    try testing.expectEqualStrings("OutOfMemory", runner.st.message);
+}
+
+test "Options.h2 forwards zig-http2 v0.3.0 ClientConfig" {
+    var lb: testutil.Loopback = undefined;
+    try lb.start(testing.io, testing.allocator, unaryOkHandler, null, .{
+        .h2 = .{
+            .connection_window_size = 2 << 20,
+            .initial_window_size = 512 << 10,
+            .max_frame_size = 32 * 1024,
+            .write_timeout_ms = 5_000,
+        },
+    });
+    defer lb.stop();
+
+    try testing.expectEqual(@as(u32, 2 << 20), lb.chan.h2c.cfg.connection_window_size);
+    try testing.expectEqual(@as(u32, 32 * 1024), lb.chan.h2c.cfg.max_frame_size);
+    try testing.expectEqual(@as(u64, 5_000), lb.chan.h2c.cfg.write_timeout_ms);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const reply = try lb.chan.unary(UnaryM, arena_state.allocator(), .{ .text = "cfg" }, .{});
+    try testing.expectEqualStrings("cfg", reply.text);
 }

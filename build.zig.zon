@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zig_http2 = .{
-            .url = "https://github.com/dnsoa/zig-http2/archive/refs/tags/v0.2.0.tar.gz",
-            .hash = "zig_http2-0.2.0-ifV7SKfZCQB9royLTgGBYOHs7QgV685yt3MPmW8_KXF8",
+            .url = "https://github.com/dnsoa/zig-http2/archive/refs/tags/v0.3.0.tar.gz",
+            .hash = "zig_http2-0.3.0-ifV7SAU0FQBD7olZN1lctZdqnxnB-hPbfxi47uy4eoGM",
         },
     },
     .paths = .{

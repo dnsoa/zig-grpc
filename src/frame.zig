@@ -54,13 +54,20 @@ pub const Assembler = struct {
         return msg;
     }
 
+    const retain_cap: usize = 64 * 1024;
+
     /// Drops already-consumed bytes so a long-lived stream whose messages never
     /// align to DATA-frame boundaries stays bounded. Full drain clears the
-    /// buffer; otherwise the tail is compacted to the front once the consumed
-    /// prefix reaches half the buffer, which keeps the copy work amortized O(1).
+    /// buffer (releasing oversized burst allocations back to `gpa`); otherwise
+    /// the tail is compacted to the front once the consumed prefix reaches half
+    /// the buffer, which keeps the copy work amortized O(1).
     fn reclaim(self: *Assembler) void {
         if (self.head == self.buf.items.len) {
-            self.buf.clearRetainingCapacity();
+            if (self.buf.capacity > retain_cap) {
+                self.buf.clearAndFree(self.gpa);
+            } else {
+                self.buf.clearRetainingCapacity();
+            }
             self.head = 0;
         } else if (self.head >= self.buf.items.len - self.head) {
             const remaining = self.buf.items.len - self.head;
@@ -193,4 +200,21 @@ test "near-maxInt(u32) frame length with uncapped max_message_size does not over
     try a.feed(&p);
     try testing.expect((try a.next(arena_state.allocator())) == null);
     try testing.expect(a.hasPartial());
+}
+
+test "Assembler releases oversized backing capacity once fully drained" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var a = Assembler.init(testing.allocator, 256 * 1024);
+    defer a.deinit();
+
+    const big = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'A');
+    try feedMsg(&a, big);
+    try testing.expect(a.buf.capacity > Assembler.retain_cap);
+
+    const out = (try a.next(arena_state.allocator())).?;
+    try testing.expectEqual(@as(usize, 128 * 1024), out.len);
+    try testing.expectEqual(@as(usize, 0), a.buf.capacity);
 }
