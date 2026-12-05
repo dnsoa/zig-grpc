@@ -18,10 +18,13 @@ pub const Metadata = metadata_mod.Metadata;
 pub const CallOptions = struct {
     metadata: []const Metadata.Entry = &.{},
     /// Encoded as `grpc-timeout`; enforced by the SERVER. v1 has no local
-    /// deadline timer — to abort a blocked recv early, call `cancel()` from
-    /// another thread.
+    /// deadline timer — to abort a blocked recv early, call `cancel()` (or
+    /// `Channel.cancelStream(call.streamId())`) from another thread.
     timeout_ns: ?u64 = null,
-    /// For `Channel.unary` only: receives the call's final Status — on success,
+    /// Optional RFC 9218 Extensible Priority (`u=0..7`, `incremental`) passed
+    /// to `zig-http2` when opening the stream (ignored if `metadata` already sets `priority`).
+    priority: ?h2.StreamPriority = null,
+    /// For `Channel.unary` / `Channel.tryUnary` only: receives the call's final Status — on success,
     /// on a non-OK status, on a transport failure that never produced one
     /// (mapped via `status.codeFromTransportError`), and on local codec
     /// encode/decode failures (mapped to `.internal`, or `.resource_exhausted`
@@ -29,21 +32,18 @@ pub const CallOptions = struct {
     status_out: ?*Status = null,
 };
 
+const direct_alloc_cap: usize = 64 * 1024;
+
 pub const RawCall = struct {
     chan: *channel_mod.Channel,
     stream: *h2.Stream,
-    assembler: frame.Assembler,
+    stream_id: u31,
     /// Owns response headers/trailers/status message until `deinit`.
     arena_state: std.heap.ArenaAllocator,
-    /// Scratch for ONE inbound event, reused across `step()` calls: readEvent
-    /// decodes the header list / copies the DATA payload in here, and by the
-    /// time `step()` returns everything worth keeping has been copied out —
-    /// headers and status into `arena_state`, body bytes into the assembler —
-    /// so the next `step()` can reset it.
-    ///
-    /// It used to be a fresh `ArenaAllocator` per event, i.e. a malloc/free
-    /// pair on every single inbound frame. `finish()` already reused one arena
-    /// across its drain loop; this is the same trick on the hot path.
+    /// Scratch for ONE inbound header/control event, reused across `step()` calls:
+    /// `readEvent` decodes initial/trailing HEADERS here, and `onHeaders` copies
+    /// kept metadata/status into `arena_state` before `step()` returns.
+    /// Inbound DATA frames bypass `ev_arena` completely via `Stream.readBody`.
     ev_arena: std.heap.ArenaAllocator,
     state: State = .awaiting_headers,
     resp_headers: ?Metadata = null,
@@ -51,11 +51,10 @@ pub const RawCall = struct {
     stat: ?Status = null,
     send_closed: bool = false,
     /// Serializes the receive path. `recvMessage`, `header` and `finish` all
-    /// drive `step()`, which mutates `state`/`stat`/`resp_headers`/`arena_state`
-    /// /`assembler` with no other protection — zig-http2 makes `readEvent`
-    /// thread-safe per stream, but that protects the transport, not this call.
-    /// `cancel()` deliberately stays outside: it touches only the h2 stream, so
-    /// it can still break a receiver out of a blocking read.
+    /// drive `step()`/`readBody`, which mutate `state`/`stat`/`resp_headers`/`arena_state`
+    /// with no other protection. `cancel()` stays outside and cancels by
+    /// immutable `stream_id` via `Client.cancelStream`, so it can safely break a
+    /// receiver out of a blocking read without racing stream pooling.
     recv_mu: Io.Mutex = .init,
     /// Set once the response-head phase has a verdict — initial HEADERS
     /// decoded, or the stream ended some other way. Lets `header()` answer
@@ -63,8 +62,8 @@ pub const RawCall = struct {
     head_settled: std.atomic.Value(bool) = .init(false),
     /// Waited on by a `header()` that found another thread already driving the
     /// receive path. It must NOT wait on `recv_mu`: a receiver keeps that lock
-    /// across a blocking `readEvent`, so once it has consumed the HEADERS it
-    /// goes straight back to waiting for the next message, still holding it —
+    /// across a blocking read, so once it has consumed the HEADERS it goes
+    /// straight back to waiting for the next message, still holding it —
     /// and `header()` would be stuck behind a value that already arrived.
     head_mu: Io.Mutex = .init,
     head_cond: Io.Condition = .init,
@@ -78,10 +77,22 @@ pub const RawCall = struct {
         return .{
             .chan = chan,
             .stream = stream,
-            .assembler = frame.Assembler.init(chan.gpa, chan.opts.max_recv_message_size),
+            .stream_id = stream.id,
             .arena_state = std.heap.ArenaAllocator.init(chan.gpa),
             .ev_arena = std.heap.ArenaAllocator.init(chan.gpa),
         };
+    }
+
+    /// Returns the HTTP/2 stream ID (`1, 3, 5, ...`). Safe to copy and pass to
+    /// `Channel.cancelStream(sid)` from a watchdog or shutdown thread.
+    pub fn streamId(self: *const RawCall) u31 {
+        return self.stream_id;
+    }
+
+    /// Emits an RFC 9218 `PRIORITY_UPDATE` frame for this call and updates the
+    /// local outbound `DATA` scheduler.
+    pub fn setPriority(self: *RawCall, prio: h2.StreamPriority) !void {
+        try self.chan.h2c.sendPriorityUpdate(self.stream_id, prio);
     }
 
     /// Frames `msg` (5-byte prefix) and sends it as flow-controlled DATA via
@@ -110,15 +121,14 @@ pub const RawCall = struct {
         self.send_closed = true; // 置位在 send 之后：失败则可重试（否则 server 永远等不到 END_STREAM）
     }
 
-    /// Tells the server to cancel (RST_STREAM CANCEL). Safe to call from a
-    /// thread other than the receiver: the underlying stream wakes a blocked
-    /// `recvMessage`/`header`, which returns promptly with a `cancelled` status.
-    ///
-    /// Deliberately touches no `RawCall` state — `stat`/`state` are owned by the
-    /// receiver thread and are materialized there when `step()` observes the
-    /// resulting `error.StreamCancelled`, so cancel never races the receiver.
+    /// Tells the server to cancel (`RST_STREAM(CANCEL)`) via `Client.cancelStream(sid)`.
+    /// Safe to call from a thread other than the receiver (and immune to `*h2.Stream`
+    /// pool reuse): wakes a blocked `recvMessage`/`header`, which returns promptly
+    /// with a `cancelled` status. For worker-owned calls with `defer call.deinit()`,
+    /// callers on other threads should prefer `chan.cancelStream(sid)` with a copied
+    /// `streamId()` so `RawCall` itself need not stay alive across the cancel.
     pub fn cancel(self: *RawCall) void {
-        self.stream.cancel() catch {};
+        self.chan.h2c.cancelStream(self.stream_id) catch {};
     }
 
     /// Releases the call. Must not race a concurrent sendMessage/recvMessage,
@@ -126,7 +136,6 @@ pub const RawCall = struct {
     /// frees the underlying h2 stream.
     pub fn deinit(self: *RawCall) void {
         self.stream.close();
-        self.assembler.deinit();
         self.arena_state.deinit();
         self.ev_arena.deinit();
         _ = self.chan.live_calls.fetchSub(1, .release);
@@ -152,31 +161,134 @@ pub const RawCall = struct {
     pub fn recvMessage(self: *RawCall, arena: std.mem.Allocator) !?[]u8 {
         self.recv_mu.lockUncancelable(self.chan.io);
         defer self.releaseRecvMu();
-        return self.recvLocked(arena);
+        return self.recvNextLocked(arena);
     }
 
-    /// `recv_mu` held. `finish()` reuses this instead of `recvMessage` because
-    /// `Io.Mutex` is not reentrant.
-    fn recvLocked(self: *RawCall, arena: std.mem.Allocator) !?[]u8 {
-        while (true) {
-            const maybe = self.assembler.next(arena) catch |e| {
-                if (self.stat == null) self.stat = switch (e) {
-                    error.MessageTooLarge => .{ .code = .resource_exhausted, .message = "message exceeds max_recv_message_size" },
-                    error.CompressedUnsupported => .{ .code = .internal, .message = "compressed message but compression is unsupported" },
-                    error.MalformedFrame => .{ .code = .internal, .message = "malformed message frame" },
-                    error.OutOfMemory => .{ .code = .resource_exhausted, .message = "out of memory" },
-                };
-                self.abandon();
-                return e;
+    /// `recv_mu` held. Reads the next message directly from `Stream.readBody` into
+    /// `arena` (or discards payload bytes on the stack when `arena == null` for `finish()`).
+    fn recvNextLocked(self: *RawCall, arena: ?std.mem.Allocator) !?[]u8 {
+        while (self.state == .awaiting_headers) {
+            try self.step();
+        }
+        if (self.state == .done) return null;
+
+        var prefix: [frame.prefix_len]u8 = undefined;
+        var p_got: usize = 0;
+        while (p_got < prefix.len) {
+            const n = self.stream.readBody(prefix[p_got..]) catch |e| {
+                return self.handleBodyReadError(e);
             };
-            if (maybe) |m| return m;
-            if (self.state == .done) {
-                if (self.assembler.hasPartial() and (self.stat == null or self.stat.?.isOk())) {
-                    self.stat = .{ .code = .internal, .message = "stream ended mid-message" };
-                }
+            if (n == 0) {
+                try self.consumePostBodyEvent(p_got > 0);
                 return null;
             }
-            try self.step();
+            p_got += n;
+        }
+
+        const msg_len = frame.decodePrefix(prefix, self.chan.opts.max_recv_message_size) catch |e| {
+            if (self.stat == null) self.stat = switch (e) {
+                error.MessageTooLarge => .{ .code = .resource_exhausted, .message = "message exceeds max_recv_message_size" },
+                error.CompressedUnsupported => .{ .code = .internal, .message = "compressed message but compression is unsupported" },
+                error.MalformedFrame => .{ .code = .internal, .message = "malformed message frame" },
+            };
+            self.abandon();
+            return e;
+        };
+
+        const dst_arena = arena orelse {
+            var rem = msg_len;
+            var discard: [16 * 1024]u8 = undefined;
+            while (rem > 0) {
+                const want = @min(rem, discard.len);
+                const n = self.stream.readBody(discard[0..want]) catch |e| {
+                    return self.handleBodyReadError(e);
+                };
+                if (n == 0) {
+                    try self.consumePostBodyEvent(true);
+                    return null;
+                }
+                rem -= n;
+            }
+            return &.{};
+        };
+
+        if (msg_len == 0) return &.{};
+        if (msg_len <= direct_alloc_cap) {
+            const out = dst_arena.alloc(u8, msg_len) catch |e| return self.failOom(e);
+            errdefer dst_arena.free(out);
+            var got: usize = 0;
+            while (got < msg_len) {
+                const n = self.stream.readBody(out[got..]) catch |e| {
+                    const res = try self.handleBodyReadError(e);
+                    dst_arena.free(out);
+                    return res;
+                };
+                if (n == 0) {
+                    try self.consumePostBodyEvent(true);
+                    dst_arena.free(out);
+                    return null;
+                }
+                got += n;
+            }
+            return out;
+        }
+
+        // Grow in <=64 KiB chunks as flow-controlled DATA actually arrives so a
+        // huge declared frame prefix cannot trigger megabyte upfront allocation.
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(dst_arena);
+        while (out.items.len < msg_len) {
+            const rem = msg_len - out.items.len;
+            const chunk_cap = @min(rem, direct_alloc_cap);
+            out.ensureUnusedCapacity(dst_arena, chunk_cap) catch |e| return self.failOom(e);
+            const dst = out.unusedCapacitySlice()[0..chunk_cap];
+            const n = self.stream.readBody(dst) catch |e| {
+                const res = try self.handleBodyReadError(e);
+                out.deinit(dst_arena);
+                return res;
+            };
+            if (n == 0) {
+                try self.consumePostBodyEvent(true);
+                out.deinit(dst_arena);
+                return null;
+            }
+            out.items.len += n;
+        }
+        return out.toOwnedSlice(dst_arena) catch |e| return self.failOom(e);
+    }
+
+    fn handleBodyReadError(self: *RawCall, err: anyerror) !?[]u8 {
+        switch (err) {
+            error.HeadersPending, error.StreamReset, error.GoingAway => {
+                try self.step();
+                return null;
+            },
+            error.StreamCancelled => {
+                if (self.stat == null) self.stat = .{ .code = .cancelled, .message = "cancelled" };
+                self.state = .done;
+                return null;
+            },
+            error.ConnectionClosed => {
+                if (self.stat == null) self.stat = .{ .code = .unavailable, .message = "connection closed" };
+                self.state = .done;
+                return err;
+            },
+            else => return err,
+        }
+    }
+
+    fn consumePostBodyEvent(self: *RawCall, has_partial: bool) !void {
+        const had_stat = self.stat != null;
+        self.step() catch |e| {
+            if (has_partial and e == error.OutOfMemory) return self.failOom(e);
+            return e;
+        };
+        if (has_partial and !had_stat) {
+            if (self.stat == null or self.stat.?.isOk() or
+                std.mem.eql(u8, self.stat.?.message, "stream ended without trailers"))
+            {
+                self.stat = .{ .code = .internal, .message = "stream ended mid-message" };
+            }
         }
     }
 
@@ -240,10 +352,8 @@ pub const RawCall = struct {
     pub fn finish(self: *RawCall) !Status {
         self.recv_mu.lockUncancelable(self.chan.io);
         defer self.releaseRecvMu();
-        var scratch = std.heap.ArenaAllocator.init(self.chan.gpa);
-        defer scratch.deinit();
         while (self.state != .done) {
-            _ = self.recvLocked(scratch.allocator()) catch |e| {
+            _ = self.recvNextLocked(null) catch |e| {
                 if (self.stat == null) {
                     self.stat = .{
                         .code = status_mod.codeFromTransportError(e),
@@ -256,10 +366,6 @@ pub const RawCall = struct {
                 }
                 break;
             };
-            _ = scratch.reset(.retain_capacity);
-        }
-        if (self.assembler.hasPartial() and (self.stat == null or self.stat.?.isOk())) {
-            self.stat = .{ .code = .internal, .message = "stream ended mid-message" };
         }
         return self.stat orelse .{ .code = .internal, .message = "call ended without status" };
     }
@@ -294,7 +400,10 @@ pub const RawCall = struct {
         _ = self.ev_arena.reset(.retain_capacity);
         const ev = self.stream.readEvent(self.ev_arena.allocator()) catch |e| switch (e) {
             error.EndOfStream => {
-                if (self.stat == null) self.stat = .{ .code = .internal, .message = "stream ended without grpc-status" };
+                if (self.stat == null) self.stat = .{
+                    .code = .internal,
+                    .message = if (self.state == .open) "stream ended without trailers" else "stream ended without grpc-status",
+                };
                 self.state = .done;
                 return;
             },
@@ -314,31 +423,15 @@ pub const RawCall = struct {
         };
         switch (ev) {
             .headers => |hd| try self.onHeaders(hd.headers, hd.end_stream),
-            .data => |d| {
-                // A gRPC response opens with HEADERS; DATA before them belongs
-                // to no valid response. Buffering it anyway was wrong twice
-                // over: the bytes surfaced as a legitimate message, and
-                // `header()` drives `step()` WITHOUT calling `assembler.next()`,
-                // so `max_recv_message_size` never got a chance to fire and a
-                // peer could grow the assembler without bound while we waited
-                // for headers that never came.
-                if (self.state == .awaiting_headers) {
-                    if (self.stat == null) self.stat = .{
-                        .code = .internal,
-                        .message = "DATA received before response headers",
-                    };
-                    self.abandon();
-                    return;
-                }
-                // Once `readEvent` pops a DATA frame from the h2 stream, dropping
-                // it on OOM would desynchronize gRPC message framing for any later
-                // recv, so abandon the stream immediately.
-                self.assembler.feed(d.payload) catch |e| return self.failOom(e);
-                if (d.end_stream) {
-                    // A gRPC response must end with trailers; DATA+END_STREAM is a violation.
-                    if (self.stat == null) self.stat = .{ .code = .internal, .message = "stream ended without trailers" };
-                    self.state = .done;
-                }
+            .data => {
+                // While `state == .awaiting_headers`, `step()` runs via `readEvent`;
+                // any DATA arriving before initial HEADERS is a protocol violation.
+                // Once `state == .open`, body bytes are consumed via `Stream.readBody`.
+                if (self.stat == null) self.stat = .{
+                    .code = .internal,
+                    .message = "DATA received before response headers",
+                };
+                self.abandon();
             },
             .rst => |r| {
                 if (self.stat == null) self.stat = .{
@@ -481,10 +574,10 @@ pub const RawCall = struct {
         return err;
     }
 
-    /// Cancels the underlying stream and ends the call (used on protocol
+    /// Cancels the underlying stream by ID and ends the call (used on protocol
     /// violations so the server stops sending).
     fn abandon(self: *RawCall) void {
-        self.stream.cancel() catch {};
+        self.chan.h2c.cancelStream(self.stream_id) catch {};
         self.state = .done;
     }
 };
@@ -582,6 +675,14 @@ pub fn Call(comptime M: anytype) type {
         /// `finish()`/`recv() == null`, owned by the call until `deinit()`.
         pub fn trailers(self: *const Self) Metadata {
             return self.raw.trailers();
+        }
+
+        pub fn streamId(self: *const Self) u31 {
+            return self.raw.streamId();
+        }
+
+        pub fn setPriority(self: *Self, prio: h2.StreamPriority) !void {
+            return self.raw.setPriority(prio);
         }
 
         pub fn cancel(self: *Self) void {
@@ -1079,7 +1180,7 @@ test "header() ends on DATA-before-HEADERS instead of buffering forever" {
     try testing.expect(finished);
     try testing.expectEqual(@as(usize, 0), w.entries); // Trailers-Only-shaped empty
     try testing.expectEqual(status_mod.Code.internal, (try call.finish()).code);
-    try testing.expect(!call.assembler.hasPartial()); // nothing was buffered
+    try testing.expectEqual(RawCall.State.done, call.state);
 }
 
 /// Blocks in `recvMessage` waiting for a message the peer never sends, so a
@@ -1669,7 +1770,7 @@ test "sendMessage and Call.send fail fast with StreamClosed after closeSend" {
     try testing.expect((try call.finish()).isOk());
 }
 
-test "assembler.feed OOM abandons call with resource_exhausted instead of corrupting framing" {
+test "recvMessage body OOM abandons call with resource_exhausted instead of corrupting framing" {
     var rp: testutil.RawPeer = undefined;
     try rp.start(testing.io, testing.allocator);
     defer rp.stop();
@@ -1689,15 +1790,12 @@ test "assembler.feed OOM abandons call with resource_exhausted instead of corrup
     const msg = [_]u8{ 0, 0, 0, 0, 4 } ++ "abcd".*;
     try rp.writeFrame(.data, 0, sid, &msg);
 
-    // Wait for initial HEADERS first so state == .open, then fail assembler.feed.
+    // Wait for initial HEADERS first so state == .open, then fail payload alloc
+    // after `readBody` has already popped the 5-byte frame prefix.
     _ = try call.header();
     var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    call.assembler.deinit();
-    call.assembler = frame.Assembler.init(fail.allocator(), 1024);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectError(error.OutOfMemory, call.recvMessage(arena_state.allocator()));
+    try testing.expectError(error.OutOfMemory, call.recvMessage(fail.allocator()));
     try testing.expectEqual(RawCall.State.done, call.state);
     try testing.expectEqual(status_mod.Code.resource_exhausted, (try call.finish()).code);
     const rst = try rp.readUntil(.rst_stream);
@@ -1898,4 +1996,183 @@ test "recvMessage OOM on Trailers-Only, initial HEADERS, and rejectHeadResponse 
         try testing.expectEqual(status_mod.Code.unavailable, st.code);
         try testing.expectEqualStrings("unexpected HTTP status", st.message);
     }
+}
+
+test "Stream.readBody reassembles >64KiB messages without ev_arena growth and detects DATA+END_STREAM / mid-message EOF" {
+    // 1) 150 KiB response message (> 64 KiB direct_alloc_cap) reassembles cleanly
+    //    into a general-purpose allocator with exact slice ownership and zero ev_arena growth.
+    {
+        const BigHandler = struct {
+            fn handle(ctx: *h2.Context) anyerror!void {
+                var req_buf: [64]u8 = undefined;
+                _ = try readAllBody(ctx, &req_buf);
+                ctx.res.status(200);
+                try ctx.res.header("content-type", "application/grpc");
+                const payload_len: u32 = 150 * 1024;
+                const prefix = frame.encodePrefix(payload_len);
+                try ctx.res.write(&prefix);
+                var chunk: [25 * 1024]u8 = undefined;
+                for (0..6) |part| {
+                    for (&chunk, 0..) |*b, idx| b.* = @truncate((part * chunk.len + idx) *% 17 +% 3);
+                    try ctx.res.write(&chunk);
+                }
+                try ctx.res.trailer("grpc-status", "0");
+                try ctx.res.finish();
+            }
+        };
+
+        var lb: testutil.Loopback = undefined;
+        try lb.start(testing.io, testing.allocator, BigHandler.handle, null, .{});
+        defer lb.stop();
+
+        var call = try lb.chan.startRaw("/test.Svc/Big", .{});
+        defer call.deinit();
+        try call.sendMessage("go");
+        try call.closeSend();
+
+        _ = try call.header();
+        const cap_before_body = call.ev_arena.queryCapacity();
+        const msg = (try call.recvMessage(testing.allocator)).?;
+        defer testing.allocator.free(msg);
+        try testing.expectEqual(@as(usize, 150 * 1024), msg.len);
+        for (msg, 0..) |b, idx| {
+            try testing.expectEqual(@as(u8, @truncate(idx *% 17 +% 3)), b);
+        }
+        try testing.expect((try call.recvMessage(testing.allocator)) == null);
+        try testing.expect((try call.finish()).isOk());
+        try testing.expectEqual(cap_before_body, call.ev_arena.queryCapacity());
+    }
+
+    // 2) DATA+END_STREAM without trailers surfaces internal ("stream ended without trailers"),
+    //    and truncated message before trailers surfaces internal ("stream ended mid-message").
+    {
+        var rp: testutil.RawPeer = undefined;
+        try rp.start(testing.io, testing.allocator);
+        defer rp.stop();
+
+        var c1 = try rp.chan.startRaw("/test.Svc/NoTrailers", .{});
+        defer c1.deinit();
+        try c1.closeSend();
+        const hf1 = try rp.readUntil(.headers);
+        testing.allocator.free(hf1.payload);
+
+        var blk1: testutil.RawPeer.HpackBlock = .{};
+        defer blk1.deinit(testing.allocator);
+        try blk1.status200(testing.allocator);
+        try blk1.literal(testing.allocator, "content-type", "application/grpc");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers, hf1.hdr.sid, blk1.buf.items);
+        const complete_msg = [_]u8{ 0, 0, 0, 0, 2 } ++ "ok".*;
+        try rp.writeFrame(.data, h2.proto.flag_end_stream, hf1.hdr.sid, &complete_msg);
+
+        const m1 = (try c1.recvMessage(testing.allocator)).?;
+        defer testing.allocator.free(m1);
+        try testing.expectEqualStrings("ok", m1);
+        try testing.expect((try c1.recvMessage(testing.allocator)) == null);
+        const st1 = try c1.finish();
+        try testing.expectEqual(status_mod.Code.internal, st1.code);
+        try testing.expectEqualStrings("stream ended without trailers", st1.message);
+
+        var c2 = try rp.chan.startRaw("/test.Svc/Truncated", .{});
+        defer c2.deinit();
+        try c2.closeSend();
+        const hf2 = try rp.readUntil(.headers);
+        testing.allocator.free(hf2.payload);
+
+        var blk2: testutil.RawPeer.HpackBlock = .{};
+        defer blk2.deinit(testing.allocator);
+        try blk2.status200(testing.allocator);
+        try blk2.literal(testing.allocator, "content-type", "application/grpc");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers, hf2.hdr.sid, blk2.buf.items);
+        const partial_msg = [_]u8{ 0, 0, 0, 0, 5, 'a', 'b' };
+        try rp.writeFrame(.data, 0, hf2.hdr.sid, &partial_msg);
+        var tblk2: testutil.RawPeer.HpackBlock = .{};
+        defer tblk2.deinit(testing.allocator);
+        try tblk2.literal(testing.allocator, "grpc-status", "0");
+        try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, hf2.hdr.sid, tblk2.buf.items);
+
+        try testing.expect((try c2.recvMessage(testing.allocator)) == null);
+        const st2 = try c2.finish();
+        try testing.expectEqual(status_mod.Code.internal, st2.code);
+        try testing.expectEqualStrings("stream ended mid-message", st2.message);
+    }
+}
+
+test "client-streaming preserves complete response across peer early close RST_STREAM(NO_ERROR)" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var call = try rp.chan.start(EchoM, .{});
+    defer call.deinit();
+    try call.send(.{ .text = "chunk-1" });
+
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+    const sid = hf.hdr.sid;
+    const df = try rp.readUntil(.data);
+    testing.allocator.free(df.payload);
+
+    // Server completes the RPC early (200 + message + OK trailers + RST_STREAM(NO_ERROR))
+    // before the client calls closeSend().
+    var blk: testutil.RawPeer.HpackBlock = .{};
+    defer blk.deinit(testing.allocator);
+    try blk.status200(testing.allocator);
+    try blk.literal(testing.allocator, "content-type", "application/grpc");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers, sid, blk.buf.items);
+    const reply_wire = [_]u8{ 0, 0, 0, 0, 4 } ++ "done".*;
+    try rp.writeFrame(.data, 0, sid, &reply_wire);
+    var tblk: testutil.RawPeer.HpackBlock = .{};
+    defer tblk.deinit(testing.allocator);
+    try tblk.literal(testing.allocator, "grpc-status", "0");
+    try rp.writeFrame(.headers, h2.proto.flag_end_headers | h2.proto.flag_end_stream, sid, tblk.buf.items);
+    try rp.writeRst(sid, .no_error);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const got = (try call.recv(arena_state.allocator())).?;
+    try testing.expectEqualStrings("done", got.text);
+    try testing.expect((try call.recv(arena_state.allocator())) == null);
+    try testing.expect((try call.finish()).isOk());
+}
+
+test "Channel.cancelStream(streamId) is ABA-safe when zig-http2 recycles *Stream slots" {
+    var lb: testutil.Loopback = undefined;
+    try lb.start(testing.io, testing.allocator, bidiEchoHandler, null, .{
+        .h2 = .{ .stream_pool_cap = 4 },
+    });
+    defer lb.stop();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Call 1 completes and returns its `*h2.Stream` into `h2c.stream_pool`.
+    var old_sid: u31 = 0;
+    var first_ptr: *const h2.Stream = undefined;
+    {
+        var c1 = try lb.chan.start(EchoM, .{});
+        defer c1.deinit();
+        old_sid = c1.streamId();
+        first_ptr = c1.raw.stream;
+        try c1.send(.{ .text = "first" });
+        try c1.closeSend();
+        try testing.expectEqualStrings("first", (try c1.recv(arena)).?.text);
+        try testing.expect((try c1.recv(arena)) == null);
+        try testing.expect((try c1.finish()).isOk());
+    }
+
+    // Call 2 reuses the exact pooled `*h2.Stream` pointer under a new stream ID.
+    var c2 = try lb.chan.start(EchoM, .{});
+    defer c2.deinit();
+    try testing.expectEqual(first_ptr, c2.raw.stream);
+    try testing.expect(c2.streamId() != old_sid);
+
+    // Late watchdog cancel targeting `old_sid` is a safe no-op and must NOT abort `c2`.
+    lb.chan.cancelStream(old_sid);
+
+    try c2.send(.{ .text = "second" });
+    try c2.closeSend();
+    try testing.expectEqualStrings("second", (try c2.recv(arena)).?.text);
+    try testing.expect((try c2.recv(arena)) == null);
+    try testing.expect((try c2.finish()).isOk());
 }

@@ -14,6 +14,16 @@ pub fn encodePrefix(msg_len: u32) [prefix_len]u8 {
     return p;
 }
 
+/// Validates and decodes a 5-byte gRPC message frame prefix against `max_message_size`.
+pub fn decodePrefix(prefix: [prefix_len]u8, max_message_size: u32) Error!usize {
+    const flag = prefix[0];
+    if (flag > 1) return error.MalformedFrame;
+    if (flag == 1) return error.CompressedUnsupported;
+    const raw_len = std.mem.readInt(u32, prefix[1..prefix_len], .big);
+    if (raw_len > max_message_size) return error.MessageTooLarge;
+    return std.math.cast(usize, raw_len) orelse return error.MessageTooLarge;
+}
+
 /// Accumulates inbound DATA payloads and yields complete messages. Consumed
 /// bytes are tracked by a read cursor; the buffer is reclaimed whenever it
 /// fully drains (mirrors zig-http2's queue pattern), so it stays bounded.
@@ -40,12 +50,7 @@ pub const Assembler = struct {
     pub fn next(self: *Assembler, arena: std.mem.Allocator) (Error || std.mem.Allocator.Error)!?[]u8 {
         const avail = self.buf.items[self.head..];
         if (avail.len < prefix_len) return null;
-        const flag = avail[0];
-        if (flag > 1) return error.MalformedFrame;
-        if (flag == 1) return error.CompressedUnsupported;
-        const raw_len = std.mem.readInt(u32, avail[1..prefix_len], .big);
-        if (raw_len > self.max_message_size) return error.MessageTooLarge;
-        const len = std.math.cast(usize, raw_len) orelse return error.MessageTooLarge;
+        const len = try decodePrefix(avail[0..prefix_len].*, self.max_message_size);
         if (avail.len - prefix_len < len) return null;
         const frame_len = prefix_len + len;
         const msg = try arena.dupe(u8, avail[prefix_len..frame_len]);

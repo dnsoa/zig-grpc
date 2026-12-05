@@ -2,6 +2,11 @@
 //! Core is bytes-in/bytes-out; message codecs plug in via comptime contracts.
 
 const std = @import("std");
+const h2 = @import("zig_http2");
+
+pub const ClientConfig = h2.ClientConfig;
+pub const ReadDeadline = h2.ReadDeadline;
+pub const StreamPriority = h2.StreamPriority;
 
 const status_mod = @import("status.zig");
 pub const Code = status_mod.Code;
@@ -36,4 +41,10 @@ test {
     _ = server_mod;
     _ = call_mod;
     _ = channel_mod;
+}
+
+test "top-level zig-http2 v0.5.0 transport re-exports match Channel/CallOptions types" {
+    if (ClientConfig != h2.ClientConfig) @compileError("ClientConfig must alias h2.ClientConfig");
+    if (ReadDeadline != h2.ReadDeadline) @compileError("ReadDeadline must alias h2.ReadDeadline");
+    if (StreamPriority != h2.StreamPriority) @compileError("StreamPriority must alias h2.StreamPriority");
 }

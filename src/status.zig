@@ -111,12 +111,19 @@ pub fn codeFromTransportError(err: anyerror) Code {
         error.StreamClosed => .failed_precondition,
         error.StreamCancelled => .cancelled,
         error.DeadlineExceeded => .deadline_exceeded,
-        // Too big to ever send/receive — retrying unchanged will not help.
-        error.MessageTooLarge, error.HeadersTooLarge => .resource_exhausted,
-        error.OutOfMemory => .resource_exhausted,
-        // Caller-supplied metadata or outbound HTTP/2 headers (zig-http2 v0.3.0
-        // InvalidHeader for :path/:authority/:scheme/header validation) refused
-        // before reaching the wire.
+        // Too big or out of local/connection capacity — retrying unchanged on
+        // the same node/pool slot will not help without backoff or spillover.
+        error.MessageTooLarge,
+        error.HeadersTooLarge,
+        error.OutOfMemory,
+        error.SystemResources,
+        error.ConcurrencyUnavailable,
+        error.ConcurrencyLimitReached,
+        => .resource_exhausted,
+        // Caller-supplied metadata, options, stream ID, or outbound HTTP/2
+        // headers (zig-http2 InvalidHeader) refused before reaching the wire.
+        error.AuthorityRequired,
+        error.InvalidStreamId,
         error.ReservedMetadataName,
         error.InvalidMetadataName,
         error.InvalidMetadataValue,
@@ -212,9 +219,14 @@ test "codeFromTransportError separates retryable from terminal" {
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.StreamIdsExhausted));
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.WriteFailed));
     try testing.expectEqual(Code.unavailable, codeFromTransportError(error.Timeout));
-    // These will not get better on retry.
+    // These will not get better on retry without changing inputs or capacity.
     try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.HeadersTooLarge));
     try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.MessageTooLarge));
+    try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.SystemResources));
+    try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.ConcurrencyUnavailable));
+    try testing.expectEqual(Code.resource_exhausted, codeFromTransportError(error.ConcurrencyLimitReached));
+    try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.AuthorityRequired));
+    try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.InvalidStreamId));
     try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.InvalidMetadataValue));
     try testing.expectEqual(Code.invalid_argument, codeFromTransportError(error.InvalidHeader));
     try testing.expectEqual(Code.failed_precondition, codeFromTransportError(error.StreamClosed));

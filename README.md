@@ -11,7 +11,7 @@ bidirectional streaming all work against a real grpc-go server
 method registry); the connection-serving path is later work.
 
 - Zig 0.17.0 (`std.Io` model)
-- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.3.1, pinned by tag + hash in `build.zig.zon`
+- Single dependency: [`zig_http2`](https://github.com/dnsoa/zig-http2), v0.5.0, pinned by tag + hash in `build.zig.zon`
 - Plaintext h2c only (TLS is the caller's job — wrap your own reader/writer)
 
 ## Install
@@ -19,7 +19,7 @@ method registry); the connection-serving path is later work.
 Fetch `zig-grpc` into `build.zig.zon`:
 
 ```sh
-zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.2.1.tar.gz
+zig fetch --save https://github.com/dnsoa/zig-grpc/archive/refs/tags/v0.3.0.tar.gz
 ```
 
 Then wire the `zig_grpc` module in `build.zig`:
@@ -121,38 +121,45 @@ const status = try call.finish(); // final gRPC Status (await trailers)
 > (for example, returning it from a helper with `defer call.deinit()`), use
 > `try call.finishInto(arena)` instead.
 
-- **Unary:** `chan.unary(M, arena, req, opts)` does send → half-close → receive
-  one → status check in one call. On a non-OK status it returns `error.RpcFailed`
-  and, if `opts.status_out` is set, writes the `Status` there.
-- **Server / client / bidi streaming:** use `start` + `send` / `recv` /
-  `closeSend` / `finish`. `recv` returns `null` once the server has finished.
+- **Unary:** `chan.unary(M, arena, req, opts)` (or non-blocking `chan.tryUnary(...)`
+  for channel pools) does send → half-close → receive one → status check in one
+  call. On a non-OK status it returns `error.RpcFailed` and, if `opts.status_out`
+  is set, writes the `Status` there.
+- **Server / client / bidi streaming:** use `start` (or non-blocking `tryStart`)
+  + `send` / `recv` / `closeSend` / `finish`. `recv` returns `null` once the
+  server has finished.
 
 `CallOptions` carries request `metadata`, an optional `timeout_ns` (sent as
-`grpc-timeout`, enforced by the **server**), and the optional `status_out`
-pointer for `unary`.
+`grpc-timeout`, enforced by the **server**), an optional RFC 9218 `priority`
+(`grpc.StreamPriority`), and the optional `status_out` pointer for `unary`/`tryUnary`.
 
 ## Threading model & v1 limits
 
 - One **sender** thread and one **receiver** thread per call (inherited from
   `h2.Stream`). `deinit` must not race a concurrent `send`/`recv`, and every
   `Call`/`RawCall` must be `deinit`'d before its owning `Channel.deinit()`.
-- `cancel()` is thread-safe and **does** interrupt a `recv` blocked on another
-  thread (it sends RST_STREAM and locally wakes the blocked read). That makes a
-  client-side deadline implementable with a watchdog thread that calls
-  `cancel()` on timeout.
+- `call.cancel()` and `chan.cancelStream(call.streamId())` are thread-safe and
+  interrupt a `recv` blocked on another thread (sending `RST_STREAM(CANCEL)` and
+  waking the local read). When a worker thread owns `Call` with `defer call.deinit()`,
+  prefer passing the copied `u31` `streamId()` to `chan.cancelStream(sid)` from
+  watchdog/shutdown threads so cancellation never races `call.deinit()` or
+  `zig-http2` stream pooling.
 - **Compression:** identity only (`grpc-encoding: identity`); a compressed
   message surfaces as an error.
-- **No connection pool / reconnect / load balancing** — a `Channel` is one
-  HTTP/2 connection.
+- **Channel lifecycle & pooling primitives:** a `Channel` wraps one HTTP/2
+  connection and exposes `isDead()`, `isDraining()`, `canOpenStream()`,
+  `activeStreams()`, `availableStreams()`, `goAway()`, `startDrain()`,
+  `setKeepalive()`, and `waitPeerSettings()` for callers building multi-channel
+  pools or health supervisors.
 - **TLS & custom transports:** not built in. `Channel.init` takes any
-  `*std.Io.Reader` / `*std.Io.Writer` with a non-empty `opts.authority`, and
-  the caller must close the transport around `Channel.deinit()` (for TCP
-  sockets, enable `TCP_NODELAY` on your socket to avoid Nagle delays on small
-  HTTP/2 frames). `connectTcp` is the plaintext h2c convenience that owns its
-  socket, derives `:authority`, and enables `TCP_NODELAY` best-effort by default
-  (`Options.tcp_nodelay`) on POSIX targets where `std.posix.system` exposes
-  `setsockopt` / `IPPROTO` / `TCP` (currently a silent no-op on Windows and WASI,
-  where Nagle remains enabled).
+  `*std.Io.Reader` / `*std.Io.Writer` with a non-empty `opts.authority`. For C
+  TLS shims backed by external `poll()` loops (OpenSSL/BoringSSL/mbedTLS), wire
+  `grpc.ReadDeadline` into `opts.h2.read_deadline` so `Channel.deinit()`,
+  `frame_read_timeout_ms`, and keepalive `PING`s can arm read deadlines and wake
+  in-flight reads; for custom blocking readers without `std.Io` cancellation or
+  `read_deadline.wake_read`, close the transport around `Channel.deinit()`. For
+  TCP sockets, enable `TCP_NODELAY` on your socket (`connectTcp` does this
+  best-effort by default via `Options.tcp_nodelay` on POSIX targets).
 
 ## Go interop
 

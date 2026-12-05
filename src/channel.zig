@@ -27,7 +27,7 @@ pub const Channel = struct {
     pub const Options = struct {
         authority: []const u8 = "",
         scheme: []const u8 = "http",
-        user_agent: []const u8 = "grpc-zig/0.2",
+        user_agent: []const u8 = "grpc-zig/0.3",
         max_recv_message_size: u32 = 4 << 20, // grpc-go default
         max_send_message_size: u32 = std.math.maxInt(u32),
         /// Best-effort `TCP_NODELAY` on sockets dialed by `connectTcp` so
@@ -42,19 +42,26 @@ pub const Channel = struct {
         /// configure `TCP_NODELAY` on their socket directly.
         tcp_nodelay: bool = true,
         /// Underlying `zig-http2` client transport configuration (flow-control
-        /// windows, `max_frame_size`, `write_timeout_ms`, keepalive PINGs,
-        /// HPACK table/header limits, and anti-flood guards).
+        /// windows, `max_frame_size`, `write_timeout_ms`, `frame_read_timeout_ms`,
+        /// `read_deadline` hooks for C TLS `poll()` shims, keepalive PINGs,
+        /// HPACK table/header/block limits, stream pooling, and anti-flood guards).
         h2: h2.ClientConfig = .{},
     };
 
+    pub const GoAway = struct {
+        last_stream_id: u31,
+        code: u32,
+    };
+
     /// `self` must stay at a stable address until `deinit` (the h2 client's
-    /// reader thread holds pointers into it). Caller owns `r`/`w`.
+    /// reader task/thread holds pointers into it). Caller owns `r`/`w`.
     ///
-    /// ⚠️ The caller must also **close the transport around `deinit`**. The h2
-    /// client's reader thread sits in a blocking read on `r`; `deinit` joins it,
-    /// and only EOF/error on the transport gets it out — so deinit'ing a channel
-    /// over a still-open connection hangs. `connectTcp` owns its socket and
-    /// handles this itself; `init` callers must do it.
+    /// On concurrent `std.Io` backends (or C TLS `poll()` transports that wire
+    /// `opts.h2.read_deadline` with `wake_read`), `deinit` interrupts the
+    /// in-flight read automatically; for custom blocking readers without
+    /// `std.Io` cancellation or `read_deadline.wake_read`, close the transport
+    /// around `deinit` so the reader exits promptly. `connectTcp` owns its
+    /// socket and handles teardown itself.
     ///
     /// When `r`/`w` wrap a TCP socket, callers should enable `TCP_NODELAY` on
     /// the socket (as `connectTcp` does by default) to avoid Nagle stalling
@@ -158,14 +165,86 @@ pub const Channel = struct {
         self.authority_owned = auth_owned;
     }
 
+    /// Cancels an active call by its HTTP/2 stream ID (`call.streamId()`).
+    /// Safe to call from any thread (e.g. a deadline watchdog or shutdown hook)
+    /// even if the worker owning `Call`/`RawCall` races into `defer call.deinit()`,
+    /// and immune to `*h2.Stream` pool slot reuse. No-op if already closed.
+    pub fn cancelStream(self: *Channel, stream_id: u31) void {
+        self.h2c.cancelStream(stream_id) catch {};
+    }
+
+    /// Returns `true` once the underlying HTTP/2 connection has terminated.
+    pub fn isDead(self: *const Channel) bool {
+        return self.h2c.isDead();
+    }
+
+    /// Returns `true` if graceful drain has begun (peer `GOAWAY` or `startDrain()`).
+    pub fn isDraining(self: *const Channel) bool {
+        return self.h2c.isDraining();
+    }
+
+    /// Lock-free check returning `true` when the channel is healthy, not draining,
+    /// and has concurrency headroom below `SETTINGS_MAX_CONCURRENT_STREAMS`.
+    pub fn canOpenStream(self: *const Channel) bool {
+        return self.h2c.canOpenStream();
+    }
+
+    /// Lock-free snapshot of currently active calls/streams on the HTTP/2 connection.
+    pub fn activeStreams(self: *const Channel) u32 {
+        return self.h2c.activeStreams();
+    }
+
+    /// Lock-free count of concurrency slots immediately available for `tryStart*`/`tryUnary`.
+    pub fn availableStreams(self: *const Channel) u32 {
+        return self.h2c.availableStreams();
+    }
+
+    /// Returns peer `GOAWAY` metadata if received, or `null` otherwise.
+    pub fn goAway(self: *Channel) ?GoAway {
+        const ga = self.h2c.goAway() orelse return null;
+        return .{ .last_stream_id = ga.last_stream_id, .code = ga.code };
+    }
+
+    /// Initiates graceful client-side connection drain (`GOAWAY(NO_ERROR)`):
+    /// marks the channel draining (`canOpenStream() == false`, new `start*` calls
+    /// return `error.GoingAway`) while letting in-flight calls finish normally.
+    pub fn startDrain(self: *Channel) !void {
+        return self.h2c.startDrain();
+    }
+
+    /// Updates keepalive `PING` interval and timeout (`0` disables keepalive)
+    /// safely while the channel is running.
+    pub fn setKeepalive(self: *Channel, time_ms: u64, timeout_ms: u64) void {
+        self.h2c.setKeepalive(time_ms, timeout_ms);
+    }
+
+    /// Waits until the server's initial `SETTINGS` frame has been applied
+    /// (`timeout_ms == 0` waits unbounded; returns `error.Timeout` on expiry).
+    pub fn waitPeerSettings(self: *Channel, timeout_ms: u64) !void {
+        return self.h2c.waitPeerSettings(timeout_ms);
+    }
+
     /// Opens a bytes-level call: sends request HEADERS, returns the RawCall.
     /// The returned value owns per-call state; call `deinit` when done.
     pub fn startRaw(self: *Channel, path: []const u8, call_opts: call_mod.CallOptions) !call_mod.RawCall {
         try validateMetadata(call_opts.metadata);
-        return self.startRawValidated(path, call_opts);
+        return self.startRawValidated(path, call_opts, false);
     }
 
-    fn startRawValidated(self: *Channel, path: []const u8, call_opts: call_mod.CallOptions) !call_mod.RawCall {
+    /// Non-blocking variant of `startRaw` for channel pools: returns
+    /// `error.ConcurrencyLimitReached` immediately instead of waiting when the
+    /// peer's `SETTINGS_MAX_CONCURRENT_STREAMS` limit is full.
+    pub fn tryStartRaw(self: *Channel, path: []const u8, call_opts: call_mod.CallOptions) !call_mod.RawCall {
+        try validateMetadata(call_opts.metadata);
+        return self.startRawValidated(path, call_opts, true);
+    }
+
+    fn startRawValidated(
+        self: *Channel,
+        path: []const u8,
+        call_opts: call_mod.CallOptions,
+        non_blocking: bool,
+    ) !call_mod.RawCall {
         // RequestHead.headers is []const hpack.Header (not the types.Header
         // re-exported as h2.Header); they are structurally identical but
         // distinct named types, so build the one openStream consumes.
@@ -198,19 +277,30 @@ pub const Channel = struct {
         }
         std.debug.assert(idx == total_count);
 
-        const s = try self.h2c.openStream(.{
+        const head: h2.RequestHead = .{
             .method = "POST",
             .scheme = self.opts.scheme,
             .path = path,
             .authority = self.opts.authority,
+            .priority = call_opts.priority,
             .headers = headers,
-        }, false);
+        };
+        const s = if (non_blocking)
+            try self.h2c.tryOpenStream(head, false)
+        else
+            try self.h2c.openStream(head, false);
         return call_mod.RawCall.init(self, s);
     }
 
     /// Opens a typed call for a comptime Method value.
     pub fn start(self: *Channel, comptime M: anytype, call_opts: call_mod.CallOptions) !call_mod.Call(M) {
         return .{ .raw = try self.startRaw(M.path, call_opts) };
+    }
+
+    /// Non-blocking variant of `start`: returns `error.ConcurrencyLimitReached`
+    /// immediately if `SETTINGS_MAX_CONCURRENT_STREAMS` is full.
+    pub fn tryStart(self: *Channel, comptime M: anytype, call_opts: call_mod.CallOptions) !call_mod.Call(M) {
+        return .{ .raw = try self.tryStartRaw(M.path, call_opts) };
     }
 
     /// One-shot unary RPC: validate metadata → encode → open → send →
@@ -226,6 +316,30 @@ pub const Channel = struct {
         arena: std.mem.Allocator,
         req: @TypeOf(M).Req,
         call_opts: call_mod.CallOptions,
+    ) !@TypeOf(M).Res {
+        return self.unaryImpl(M, arena, req, call_opts, false);
+    }
+
+    /// Non-blocking variant of `unary` for channel pools: returns
+    /// `error.ConcurrencyLimitReached` (with `status_out` set to `.resource_exhausted`)
+    /// immediately if the peer's concurrency limit is full.
+    pub fn tryUnary(
+        self: *Channel,
+        comptime M: anytype,
+        arena: std.mem.Allocator,
+        req: @TypeOf(M).Req,
+        call_opts: call_mod.CallOptions,
+    ) !@TypeOf(M).Res {
+        return self.unaryImpl(M, arena, req, call_opts, true);
+    }
+
+    fn unaryImpl(
+        self: *Channel,
+        comptime M: anytype,
+        arena: std.mem.Allocator,
+        req: @TypeOf(M).Req,
+        call_opts: call_mod.CallOptions,
+        non_blocking: bool,
     ) !@TypeOf(M).Res {
         validateMetadata(call_opts.metadata) catch |e| {
             writeStatusBestEffort(call_opts, arena, .{
@@ -249,7 +363,7 @@ pub const Channel = struct {
             return error.MessageTooLarge;
         }
 
-        var raw = self.startRawValidated(M.path, call_opts) catch |e| {
+        var raw = self.startRawValidated(M.path, call_opts, non_blocking) catch |e| {
             // No call exists yet, so there is no RawCall.stat to prefer.
             writeStatusBestEffort(call_opts, arena, .{
                 .code = status_mod.codeFromTransportError(e),
@@ -1442,24 +1556,129 @@ test "unary initializes status_out on OK writeStatus OOM and handles >12 metadat
     try testing.expectEqualStrings("OutOfMemory", runner.st.message);
 }
 
-test "Options.h2 forwards zig-http2 v0.3.0 ClientConfig" {
+test "Options.h2 forwards zig-http2 v0.5.0 ClientConfig, ReadDeadline, tryUnary, priority, and lifecycle probes" {
+    const DeadlineSpy = struct {
+        armed: std.atomic.Value(u32) = .init(0),
+        woken: std.atomic.Value(u32) = .init(0),
+
+        fn setDeadlineNs(ctx: *anyopaque, duration_ns: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (duration_ns > 0) _ = self.armed.fetchAdd(1, .monotonic);
+        }
+        fn takeTimeout(_: *anyopaque) bool {
+            return false;
+        }
+        fn wakeRead(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.woken.fetchAdd(1, .monotonic);
+        }
+        fn hooks(self: *@This()) h2.ReadDeadline {
+            return .{
+                .ctx = self,
+                .set_deadline_ns = setDeadlineNs,
+                .take_timeout = takeTimeout,
+                .wake_read = wakeRead,
+            };
+        }
+    };
+
+    var spy: DeadlineSpy = .{};
     var lb: testutil.Loopback = undefined;
     try lb.start(testing.io, testing.allocator, unaryOkHandler, null, .{
         .h2 = .{
-            .connection_window_size = 2 << 20,
+            .connection_window_size = 8 << 20,
             .initial_window_size = 512 << 10,
             .max_frame_size = 32 * 1024,
             .write_timeout_ms = 5_000,
+            .frame_read_timeout_ms = 10_000,
+            .max_header_block_bytes = 128 * 1024,
+            .stream_pool_cap = 4,
+            .read_deadline = spy.hooks(),
         },
     });
-    defer lb.stop();
+    var stopped = false;
+    defer if (!stopped) lb.stop();
 
-    try testing.expectEqual(@as(u32, 2 << 20), lb.chan.h2c.cfg.connection_window_size);
+    try lb.chan.waitPeerSettings(5_000);
+    try testing.expect(!lb.chan.isDead());
+    try testing.expect(!lb.chan.isDraining());
+    try testing.expect(lb.chan.canOpenStream());
+    try testing.expectEqual(@as(u32, 0), lb.chan.activeStreams());
+    try testing.expect(lb.chan.availableStreams() > 0);
+    try testing.expectEqual(@as(u32, 8 << 20), lb.chan.h2c.cfg.connection_window_size);
     try testing.expectEqual(@as(u32, 32 * 1024), lb.chan.h2c.cfg.max_frame_size);
-    try testing.expectEqual(@as(u64, 5_000), lb.chan.h2c.cfg.write_timeout_ms);
+    try testing.expectEqual(@as(u64, 10_000), lb.chan.h2c.cfg.frame_read_timeout_ms);
+    try testing.expectEqual(@as(u32, 128 * 1024), lb.chan.h2c.cfg.max_header_block_bytes);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const reply = try lb.chan.unary(UnaryM, arena_state.allocator(), .{ .text = "cfg" }, .{});
+    const reply = try lb.chan.tryUnary(UnaryM, arena_state.allocator(), .{ .text = "cfg" }, .{
+        .priority = .{ .urgency = 1, .incremental = true },
+    });
     try testing.expectEqualStrings("cfg", reply.text);
+
+    // Graceful client-side drain blocks new streams with GoingAway -> unavailable.
+    try lb.chan.startDrain();
+    try testing.expect(lb.chan.isDraining());
+    try testing.expect(!lb.chan.canOpenStream());
+    try testing.expectEqual(@as(u32, 0), lb.chan.availableStreams());
+    var drain_st: status_mod.Status = undefined;
+    try testing.expectError(error.GoingAway, lb.chan.tryUnary(
+        UnaryM,
+        arena_state.allocator(),
+        .{ .text = "after-drain" },
+        .{ .status_out = &drain_st },
+    ));
+    try testing.expectEqual(status_mod.Code.unavailable, drain_st.code);
+
+    stopped = true;
+    lb.stop();
+    try testing.expect(lb.chan.isDead());
+    try testing.expect(spy.woken.load(.acquire) >= 1);
+}
+
+test "tryStart, tryUnary, and setPriority exercise zig-http2 v0.5.0 non-blocking admission and RFC 9218 priority" {
+    var rp: testutil.RawPeer = undefined;
+    try rp.start(testing.io, testing.allocator);
+    defer rp.stop();
+
+    var max1: [6]u8 = undefined;
+    h2.proto.putSetting(&max1, h2.proto.set_max_concurrent_streams, 1);
+    try rp.writeFrame(.settings, 0, 0, &max1);
+    while (true) {
+        const f = try rp.readFrame();
+        const is_ack = f.hdr.ftype == .settings and (f.hdr.flags & h2.proto.flag_ack != 0);
+        testing.allocator.free(f.payload);
+        if (is_ack) break;
+    }
+
+    var c1 = try rp.chan.tryStart(UnaryM, .{
+        .priority = .{ .urgency = 1, .incremental = true },
+    });
+    defer c1.deinit();
+    const hf = try rp.readUntil(.headers);
+    testing.allocator.free(hf.payload);
+
+    // Dynamic RFC 9218 reprioritization emits a PRIORITY_UPDATE frame on stream 0.
+    try c1.setPriority(.{ .urgency = 2, .incremental = false });
+    const pf = try rp.readUntil(.priority_update);
+    defer testing.allocator.free(pf.payload);
+    try testing.expectEqual(@as(u31, 0), pf.hdr.sid);
+    try testing.expectEqual(@as(u32, c1.streamId()), std.mem.readInt(u32, pf.payload[0..4], .big));
+    try testing.expectEqualStrings("u=2", pf.payload[4..]);
+
+    // Concurrency slot 1/1 is occupied: non-blocking admission returns immediately.
+    try testing.expect(!rp.chan.canOpenStream());
+    try testing.expectError(error.ConcurrencyLimitReached, rp.chan.tryStart(UnaryM, .{}));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var st: status_mod.Status = undefined;
+    try testing.expectError(error.ConcurrencyLimitReached, rp.chan.tryUnary(
+        UnaryM,
+        arena_state.allocator(),
+        .{ .text = "spillover" },
+        .{ .status_out = &st },
+    ));
+    try testing.expectEqual(status_mod.Code.resource_exhausted, st.code);
 }

@@ -1,12 +1,12 @@
 .{
     .name = .zig_grpc,
-    .version = "0.2.1",
+    .version = "0.3.0",
     .fingerprint = 0xe32e066f4b1ab5fb,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zig_http2 = .{
-            .url = "https://github.com/dnsoa/zig-http2/archive/refs/tags/v0.3.1.tar.gz",
-            .hash = "zig_http2-0.3.1-ifV7SL1RFgBYIO7wygvmtMtAYsjtPlUIawMSEu9LDAJy",
+            .url = "https://github.com/dnsoa/zig-http2/archive/refs/tags/v0.5.0.tar.gz",
+            .hash = "zig_http2-0.5.0-ifV7SCsPGwB1WANWhMfLRw1RIcStcpWeBMHJAIn9DNtO",
         },
     },
     .paths = .{
